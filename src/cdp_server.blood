@@ -1,0 +1,164 @@
+namespace umbra.cdp_server
+
+// EXPERIMENTAL: Loopback-only CDP discovery & JSON-RPC 2.0 prototype.
+// Umbra does NOT embed V8; prefer `umbra mcp` for agent workflows.
+
+const BIND_HOST: str = "127.0.0.1"
+const DEFAULT_PORT: u16 = 9222
+const MAX_WS_FRAME_BYTES: u64 = 1048576
+
+const RPC_PARSE_ERROR: i64 = -32700
+const RPC_INVALID_REQUEST: i64 = -32600
+const RPC_METHOD_NOT_FOUND: i64 = -32601
+const RPC_INVALID_PARAMS: i64 = -32602
+const RPC_SERVER_ERROR: i64 = -32000
+
+@derive(std.Json, Eq, Show)
+pub struct BrowserVersion {
+  pub protocolVersion: str,
+  pub product: str,
+  pub revision: str,
+  pub userAgent: str,
+  pub jsVersion: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RpcRequest {
+  pub jsonrpc: str,
+  pub id: u64,
+  pub method: str,
+  pub url: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RpcResponse {
+  pub jsonrpc: str,
+  pub id: u64,
+  pub has_error: bool,
+  pub error_code: i64,
+  pub error_message: str,
+  pub result: str,
+}
+
+pub fn browser_version(user_agent: str) -> BrowserVersion {
+  BrowserVersion {
+    protocolVersion: "1.3",
+    product: "Umbra/0.4.0 (experimental zero-JS)",
+    revision: "blood-0.0.28",
+    userAgent: user_agent.clone(),
+    jsVersion: "none",
+  }
+}
+
+pub fn is_loopback_host_header(raw_host: str) -> bool {
+  let clean = (std.text.trim(raw_host)).lower()
+  let host_only = if std.text.starts_with(clean, "[") {
+    try {
+      let i = std.text.find(clean, "]")?
+      (clean)[0..i + 1].clone()
+    } catch {
+      _ => return false,
+    }
+  } else {
+    try {
+      let ci = std.text.find(clean, ":")?
+      (clean)[0..ci].clone()
+    } catch {
+      _ => clean.clone(),
+    }
+  }
+  host_only == "127.0.0.1" || host_only == "localhost" || host_only == "[::1]"
+}
+
+pub fn is_allowed_ws_origin(origin: str) -> bool {
+  let clean = (std.text.trim(origin)).lower()
+  if clean.len() == 0 { return true }
+  std.text.starts_with(clean, "http://127.0.0.1")
+    || std.text.starts_with(clean, "http://localhost")
+    || std.text.starts_with(clean, "http://[::1]")
+}
+
+pub fn http_json_version(port: u16, user_agent: str) -> str {
+  let ver = browser_version(user_agent)
+  "{\"Browser\":\"${ver.product}\",\"Protocol-Version\":\"${ver.protocolVersion}\",\"User-Agent\":\"${ver.userAgent}\",\"V8-Version\":\"${ver.jsVersion}\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:$port/devtools/browser\"}"
+}
+
+fn rpc_ok(id: u64, result: str) -> RpcResponse {
+  RpcResponse { jsonrpc: "2.0", id, has_error: false, error_code: 0, error_message: "", result: result.clone() }
+}
+
+fn rpc_err(id: u64, code: i64, msg: str) -> RpcResponse {
+  RpcResponse { jsonrpc: "2.0", id, has_error: true, error_code: code, error_message: msg.clone(), result: "" }
+}
+
+pub fn dispatch(
+  mut session: umbra.session.SessionState,
+  req: RpcRequest,
+) -> RpcResponse needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+  if req.jsonrpc != "2.0" {
+    return rpc_err(req.id, RPC_INVALID_REQUEST, "expected jsonrpc 2.0")
+  }
+  match req.method {
+    "Browser.getVersion" => rpc_ok(req.id, std.json.encode(browser_version(session.user_agent))),
+    "Page.navigate" => {
+      if req.url.len() == 0 { return rpc_err(req.id, RPC_INVALID_PARAMS, "missing url") }
+      let rec = umbra.session.navigate(mut session, req.url)
+      if !rec.ok { return rpc_err(req.id, RPC_SERVER_ERROR, "${rec.error_code}: ${rec.error_message}") }
+      rpc_ok(req.id, "{\"frameId\":\"1\",\"url\":\"${rec.url}\"}")
+    },
+    "Runtime.evaluate" => rpc_ok(req.id, "{\"result\":{\"type\":\"undefined\"},\"exceptionDetails\":{\"text\":\"zero-JS browser: no V8 runtime\"}}"),
+    "Umbra.getMarkdown" => rpc_ok(req.id, std.json.encode(session.current_markdown)),
+    _ => rpc_err(req.id, RPC_METHOD_NOT_FOUND, "unknown method: ${req.method}"),
+  }
+}
+
+pub fn serve(
+  port: u16,
+  user_agent: str,
+  allow_private: bool,
+  ignore_robots: bool,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+  let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+  defer std.sys.Net.close_quiet(move listener)
+  let session = umbra.session.new_session("cdp-exp", user_agent, allow_private, ignore_robots)?
+  std.sys.Stdio.write_out("umbra experimental CDP server on http://$BIND_HOST:$port (zero-JS)\n")?
+  while true {
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let rx = std.bytes.Bytes.with_capacity(MAX_WS_FRAME_BYTES)
+    let n = std.sys.Net.recv_upto(client, mut rx, MAX_WS_FRAME_BYTES + 1)?
+    if n > MAX_WS_FRAME_BYTES {
+      std.sys.Net.send(client, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n")?
+      continue
+    }
+    let raw = rx.into_str_lossy()
+    let lines = std.text.split(raw, "\r\n")
+    let request_line = if lines.len() > 0 { lines[0].clone() } else { "" }
+    let host_hdr = ""
+    let origin_hdr = ""
+    for line in lines {
+      let low = (line).lower()
+      if std.text.starts_with(low, "host:") { host_hdr = std.text.trim((line)[5..line.len()]) }
+      if std.text.starts_with(low, "origin:") { origin_hdr = std.text.trim((line)[7..line.len()]) }
+    }
+    if !is_loopback_host_header(host_hdr) || !is_allowed_ws_origin(origin_hdr) {
+      std.sys.Net.send(client, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")?
+      continue
+    }
+    let body = if std.text.starts_with(request_line, "GET /json/version") {
+      http_json_version(port, user_agent)
+    } else if std.text.starts_with(request_line, "GET /json/list") || std.text.starts_with(request_line, "GET /json ") {
+      "[{\"targetId\":\"1\",\"type\":\"page\",\"url\":\"${session.current_url}\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:$port/devtools/page/1\"}]"
+    } else {
+      let sep = std.text.find(raw, "\r\n\r\n") ?? 0
+      let payload = if sep > 0 && sep + 4 <= raw.len() { (raw)[sep + 4..raw.len()].clone() } else { raw.clone() }
+      let resp = try {
+        dispatch(mut session, std.json.decode<RpcRequest>(payload)?)
+      } catch {
+        _ => rpc_err(0, RPC_PARSE_ERROR, "invalid JSON-RPC 2.0 payload"),
+      }
+      std.json.encode(resp)
+    }
+    std.sys.Net.send(client, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+  }
+}

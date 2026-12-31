@@ -1,0 +1,35 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Blood compiler outputs & caches
+.blood/
+build/
+dist/
+target/
+*.o
+*.dylib
+*.so
+*.wasm
+*.out
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Editor files
+.vscode/
+.idea/
+.zed/
+*.swp
+*.swo
+*~
+
+# Logs & temp
+*.log
+/tmp/

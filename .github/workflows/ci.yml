@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Official v0.0.28 prebuilt archives: macos-arm64 (Apple Silicon), linux-x86_64, linux-arm64, windows-x86_64.
+        os: [ubuntu-latest, macos-15]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Static syntax & script check
+        run: |
+          bash -n scripts/verify_macos.sh
+          python3 - << 'PY'
+          import os, re, sys
+
+          def strip_strings_and_comments(line):
+              out = []
+              in_str = False
+              esc = False
+              i = 0
+              while i < len(line):
+                  c = line[i]
+                  if in_str:
+                      if esc:
+                          esc = False
+                      elif c == '\\':
+                          esc = True
+                      elif c == '"':
+                          in_str = False
+                      i += 1
+                      continue
+                  if c == '/' and i + 1 < len(line) and line[i + 1] == '/':
+                      break
+                  if c == '"':
+                      in_str = True
+                      out.append('""')
+                      i += 1
+                      continue
+                  out.append(c)
+                  i += 1
+              return ''.join(out)
+
+          checks = [
+              ("use keyword", re.compile(r'^\s*use\s+', re.M)),
+              ("let mut", re.compile(r'\blet\s+mut\b')),
+              ("block comment /*", re.compile(r'/\*')),
+              ("bare Some(", re.compile(r'(?<![.\w])Some\s*\(')),
+              ("bare Ok(", re.compile(r'(?<![.\w])Ok\s*\(')),
+              ("bare Err(", re.compile(r'(?<![.\w])Err\s*\(')),
+              ("bare None", re.compile(r'(?<![.\w])None\b')),
+              ("as cast", re.compile(r'\bas\s+[A-Za-z_]\w*')),
+              ("std.str", re.compile(r'\bstd\.str\b')),
+              ("std.Map", re.compile(r'\bstd\.Map\b')),
+              ("double colon ::", re.compile(r'::')),
+              ("string + concat", re.compile(r'""\s*\+|\+\s*""')),
+          ]
+          bad = []
+          for root, _, files in os.walk("."):
+              if ".git" in root:
+                  continue
+              for name in sorted(files):
+                  if name.endswith(".blood") and name != "package.blood":
+                      path = os.path.join(root, name)
+                      with open(path, encoding="utf-8") as fh:
+                          for ln, line in enumerate(fh, 1):
+                              code = strip_strings_and_comments(line)
+                              for label, pat in checks:
+                                  target = line if label == "block comment /*" else code
+                                  if pat.search(target):
+                                      bad.append(f"{path}:{ln} [{label}]")
+          if bad:
+              print("Forbidden syntax found:\n" + "\n".join(bad))
+              sys.exit(1)
+          print("Static syntax checks passed.")
+          PY
+
+      - name: Install Blood toolchain
+        # Adjust if anomalyco/blood changes its installer URL or publishes an official GitHub Action.
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - run: blood --version
+      - run: blood check
+      - run: blood test
+      - run: blood test --engine vm

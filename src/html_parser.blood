@@ -1,0 +1,939 @@
+namespace umbra.html_parser
+
+pub const NONE_IDX: u32 = 4294967295
+const MAX_HTML_BYTES: u64 = 4194304
+const MAX_DOM_NODES: u64 = 100000
+const MAX_DOM_DEPTH: u64 = 256
+const MAX_ATTR_BYTES: u64 = 65536
+const MAX_ATTRS_PER_NODE: u64 = 128
+const MAX_CLOSE_UNWIND: u64 = 64
+
+/// Zero-copy byte span into the immutable input HTML buffer.
+@derive(Copy, Eq, Show)
+pub struct Span {
+  pub start: u32,
+  pub end: u32,
+}
+
+/// Slice a zero-copy view from `input` using a byte `Span`.
+pub fn span_slice(input: str, sp: Span) -> str {
+  let s = sp.start.to_u64()
+  let e = sp.end.to_u64()
+  if s >= e || s >= input.len() {
+    return ""
+  }
+  let clamped_end = if e > input.len() { input.len() } else { e }
+  (input)[s..clamped_end]
+}
+
+/// Attribute entry stored in the flat arena `Vec<Attr>`.
+@derive(Copy, Eq, Show)
+pub struct Attr {
+  pub name_span: Span,
+  pub val_span: Span,
+  pub has_entity: bool,
+  pub is_boolean: bool,
+}
+
+/// Node category stored inside the flat index-based arena DOM.
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+  Document,
+  Element,
+  Text,
+}
+
+/// Intrusive linked-tree DOM node using `u32` indices (zero heap pointers per node).
+@derive(Copy, Eq, Show)
+pub struct Node {
+  pub kind: NodeKind,
+  pub tag_span: Span,
+  pub text_span: Span,
+  pub has_entity: bool,
+  pub parent: u32,
+  pub first_child: u32,
+  pub last_child: u32,
+  pub next_sibling: u32,
+  pub attr_start: u32,
+  pub attr_len: u32,
+  pub depth: u16,
+  pub dropped: bool,
+}
+
+/// Extracted document metadata (`<title>`, `<meta>`, `<link rel="canonical">`, `<base>`, `og:*`).
+@derive(Eq, Show)
+pub struct PageMeta {
+  pub title: str,
+  pub description: str,
+  pub canonical_url: str,
+  pub base_url: str,
+  pub og_title: str,
+  pub og_description: str,
+  pub og_image: str,
+}
+
+/// Flat arena DOM container holding all nodes, attributes, and metadata.
+pub struct ArenaDoc {
+  pub source: str,
+  pub nodes: Vec<Node>,
+  pub attrs: Vec<Attr>,
+  pub root: u32,
+  pub truncated: bool,
+  pub meta: PageMeta,
+}
+
+/// Parser errors when hard DoS caps are exceeded.
+@derive(Eq, Show)
+pub enum ParseError {
+  InputTooLarge(u64),
+}
+
+/// Tokenizer state for the single-pass `O(n)` byte state machine.
+@derive(Copy, Eq, Show)
+enum TokState {
+  Data,
+  TagOpen,
+  TagName,
+  CloseTagName,
+  BeforeAttrName,
+  AttrName,
+  AfterAttrName,
+  BeforeAttrValue,
+  AttrValueDouble,
+  AttrValueSingle,
+  AttrValueUnquoted,
+  CommentOrDoctype,
+  CommentBody,
+  CdataBody,
+  RawText,
+  RcData,
+}
+
+/// Fast ASCII case-folding (`b | 0x20` for `'A'..'Z'`).
+@overflow(wrap)
+pub fn ascii_lower_byte(b: u8) -> u8 {
+  if b >= 65 && b <= 90 {
+    b | 0x20
+  } else {
+    b
+  }
+}
+
+/// Lowercase an ASCII string byte-by-byte using `ascii_lower_byte`.
+pub fn ascii_lower(s: str) -> str {
+  let out = ""
+  for i in 0..s.len() {
+    let ch = ascii_lower_byte((s).byte(i))
+    out.push(std.text.from_scalar((ch).to_u32()))
+  }
+  out
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+  b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+/// Return true for HTML5 void elements (`br`, `img`, `meta`, `link`, `input`, `hr`, etc.).
+pub fn is_void_tag(tag: str) -> bool {
+  tag == "br"
+    || tag == "img"
+    || tag == "meta"
+    || tag == "link"
+    || tag == "input"
+    || tag == "hr"
+    || tag == "area"
+    || tag == "base"
+    || tag == "col"
+    || tag == "embed"
+    || tag == "param"
+    || tag == "source"
+    || tag == "track"
+    || tag == "wbr"
+}
+
+/// Raw-text elements whose content is skipped until a matching close tag.
+pub fn is_raw_text_tag(tag: str) -> bool {
+  tag == "script" || tag == "style" || tag == "noscript"
+}
+
+/// RCDATA elements (`textarea`, `title`) where entities decode but tags do not nest.
+pub fn is_rcdata_tag(tag: str) -> bool {
+  tag == "textarea" || tag == "title"
+}
+
+/// Block peers that implicitly close an already-open sibling of the same tag (`p`, `li`, `dt`, `dd`, `tr`, `td`, `th`).
+pub fn is_implicit_peer(open_tag: str, new_tag: str) -> bool {
+  if open_tag == "p" && (new_tag == "p" || new_tag == "div" || new_tag == "h1" || new_tag == "h2" || new_tag == "h3" || new_tag == "h4" || new_tag == "ul" || new_tag == "ol" || new_tag == "table" || new_tag == "blockquote" || new_tag == "pre") {
+    return true
+  }
+  if open_tag == "li" && new_tag == "li" {
+    return true
+  }
+  if (open_tag == "dt" || open_tag == "dd") && (new_tag == "dt" || new_tag == "dd") {
+    return true
+  }
+  if (open_tag == "td" || open_tag == "th") && (new_tag == "td" || new_tag == "th" || new_tag == "tr") {
+    return true
+  }
+  if open_tag == "tr" && new_tag == "tr" {
+    return true
+  }
+  false
+}
+
+/// Lazy single-pass HTML entity decoder gated by `has_entity`.
+pub fn decode_entities_if_needed(raw: str, has_entity: bool) -> str {
+  if !has_entity {
+    return raw.clone()
+  }
+  let out = ""
+  let i: u64 = 0
+  let n = raw.len()
+  while i < n {
+    let b = (raw).byte(i)
+    if b == 38 {
+      let rest = (raw)[i..n]
+      if std.text.starts_with(rest, "&amp;") {
+        out.push("&")
+        i += 5
+      } else if std.text.starts_with(rest, "&lt;") {
+        out.push("<")
+        i += 4
+      } else if std.text.starts_with(rest, "&gt;") {
+        out.push(">")
+        i += 4
+      } else if std.text.starts_with(rest, "&quot;") {
+        out.push("\"")
+        i += 6
+      } else if std.text.starts_with(rest, "&#39;") || std.text.starts_with(rest, "&apos;") {
+        out.push("'")
+        i += if std.text.starts_with(rest, "&#39;") { 5 } else { 6 }
+      } else if std.text.starts_with(rest, "&nbsp;") {
+        out.push(" ")
+        i += 6
+      } else if std.text.starts_with(rest, "&#") {
+        let semi: Option<u64> = try {
+          .Some(std.text.find(rest, ";")?)
+        } catch {
+          _ => .None,
+        }
+        match semi {
+          .Some(si) => {
+            if si > 2 && si <= 8 {
+              let num_str = (rest)[2..si]
+              let code: u64 = if std.text.starts_with(num_str, "x") || std.text.starts_with(num_str, "X") {
+                std.num.parse_u64_radix((num_str)[1..num_str.len()], 16) ?? 0
+              } else {
+                std.num.parse_u64(num_str) ?? 0
+              }
+              if code > 0 && code <= 127 {
+                out.push(std.text.from_scalar((code.to_u8()).to_u32()))
+              } else if code > 127 {
+                out.push(std.text.from_scalar(code.to_u32()))
+              } else {
+                out.push("&")
+              }
+              i += si + 1
+            } else {
+              out.push("&")
+              i += 1
+            }
+          },
+          .None => {
+            out.push("&")
+            i += 1
+          },
+        }
+      } else {
+        out.push("&")
+        i += 1
+      }
+    } else {
+      out.push(std.text.from_scalar((b).to_u32()))
+      i += 1
+    }
+  }
+  out
+}
+
+/// Append a child node index to `parent_idx` maintaining intrusive `first_child`/`last_child`/`next_sibling`.
+fn append_child(mut nodes: Vec<Node>, parent_idx: u32, child_idx: u32) {
+  let pi = parent_idx.to_u64()
+  let ci = child_idx.to_u64()
+  nodes[ci].parent = parent_idx
+  nodes[ci].next_sibling = NONE_IDX
+  if nodes[pi].first_child == NONE_IDX {
+    nodes[pi].first_child = child_idx
+    nodes[pi].last_child = child_idx
+  } else {
+    let last = nodes[pi].last_child.to_u64()
+    nodes[last].next_sibling = child_idx
+    nodes[pi].last_child = child_idx
+  }
+}
+
+/// Look up an attribute value (case-insensitive) on a node in the arena.
+pub fn get_attr(doc: ArenaDoc, node_idx: u32, wanted_name: str) -> Option<str> {
+  let node = doc.nodes[node_idx.to_u64()]
+  let target = ascii_lower(wanted_name)
+  let start = node.attr_start.to_u64()
+  let end = start + node.attr_len.to_u64()
+  for i in start..end {
+    let attr = doc.attrs[i]
+    let aname = ascii_lower(span_slice(doc.source, attr.name_span))
+    if aname == target {
+      if attr.is_boolean {
+        return .Some("")
+      }
+      let raw = span_slice(doc.source, attr.val_span).clone()
+      return .Some(decode_entities_if_needed(raw, attr.has_entity))
+    }
+  }
+  .None
+}
+
+/// Get the lowercase tag name of a node from its zero-copy `Span`.
+/// Check whether an element has an attribute (including boolean attributes with empty value).
+pub fn has_attr(doc: ArenaDoc, node_idx: u32, wanted_name: str) -> bool {
+  let node = doc.nodes[node_idx.to_u64()]
+  let target = ascii_lower(wanted_name)
+  let start = node.attr_start.to_u64()
+  let count = node.attr_len.to_u64()
+  for k in 0..count {
+    let attr = doc.attrs[start + k]
+    let raw_name = span_slice(doc.source, attr.name_span)
+    if ascii_lower(raw_name) == target {
+      return true
+    }
+  }
+  false
+}
+
+pub fn get_tag(doc: ArenaDoc, node_idx: u32) -> str {
+  let node = doc.nodes[node_idx.to_u64()]
+  ascii_lower(span_slice(doc.source, node.tag_span))
+}
+
+/// Get decoded text content for a text node using lazy `has_entity` gating.
+pub fn get_text(doc: ArenaDoc, node_idx: u32) -> str {
+  let node = doc.nodes[node_idx.to_u64()]
+  let raw = span_slice(doc.source, node.text_span).clone()
+  decode_entities_if_needed(raw, node.has_entity)
+}
+
+/// Push a pending attribute into `attrs` enforcing duplicate-first, `max_attrs_per_node`, and `max_attr_bytes`.
+fn push_attr(
+  input: str,
+  mut attrs: Vec<Attr>,
+  mut seen: std.SecureMap<str, bool>,
+  name_sp: Span,
+  val_sp: Span,
+  has_ent: bool,
+  is_bool: bool,
+  node_attr_count: u64,
+  mut node_attr_bytes: u64,
+) -> u64 {
+  if node_attr_count >= MAX_ATTRS_PER_NODE {
+    return node_attr_count
+  }
+  let name = ascii_lower(span_slice(input, name_sp))
+  if name.len() == 0 {
+    return node_attr_count
+  }
+  if seen.contains_str(name) {
+    return node_attr_count
+  }
+  let added = name.len() + (val_sp.end.to_u64() - val_sp.start.to_u64())
+  if node_attr_bytes + added > MAX_ATTR_BYTES {
+    return node_attr_count
+  }
+  seen.insert(name, true)
+  node_attr_bytes += added
+  attrs.push(Attr {
+    name_span: name_sp,
+    val_span: val_sp,
+    has_entity: has_ent,
+    is_boolean: is_bool,
+  })
+  node_attr_count + 1
+}
+
+/// Parse HTML bytes in a single `O(n)` pass into a flat index-based arena DOM.
+pub fn parse_html(input: str) -> ArenaDoc needs { std.sys.Random } fails { ParseError, std.sys.IoError } {
+  if input.len() > MAX_HTML_BYTES {
+    fail .InputTooLarge(input.len())
+  }
+
+  let nodes: Vec<Node> = [
+    Node {
+      kind: .Document,
+      tag_span: Span { start: 0, end: 0 },
+      text_span: Span { start: 0, end: 0 },
+      has_entity: false,
+      parent: NONE_IDX,
+      first_child: NONE_IDX,
+      last_child: NONE_IDX,
+      next_sibling: NONE_IDX,
+      attr_start: 0,
+      attr_len: 0,
+      depth: 0,
+      dropped: false,
+    }
+  ]
+  let attrs: Vec<Attr> = []
+  let open_stack: Vec<u32> = [0]
+  let truncated = false
+  let in_template_depth: u64 = 0
+
+  let state: TokState = .Data
+  let text_start: u64 = 0
+  let text_has_entity = false
+  let tag_start: u64 = 0
+  let tag_end: u64 = 0
+  let self_closing = false
+  let raw_end_tag = ""
+
+  let attr_start_idx: u64 = 0
+  let attr_count: u64 = 0
+  let attr_bytes: u64 = 0
+  let seen_attrs: std.SecureMap<str, bool> = std.SecureMap.new()?
+  let cur_attr_name = Span { start: 0, end: 0 }
+  let cur_attr_val_start: u64 = 0
+  let cur_attr_has_entity = false
+
+  let i: u64 = 0
+  let n = input.len()
+
+  while i < n {
+    let b = (input).byte(i)
+    match state {
+      .Data => {
+        if b == 60 {
+          if i > text_start && in_template_depth == 0 {
+            if nodes.len() < MAX_DOM_NODES {
+              let child_idx = nodes.len().to_u32()
+              let parent_idx = open_stack[open_stack.len() - 1]
+              let d = nodes[parent_idx.to_u64()].depth + 1
+              nodes.push(Node {
+                kind: .Text,
+                tag_span: Span { start: 0, end: 0 },
+                text_span: Span { start: text_start.to_u32(), end: i.to_u32() },
+                has_entity: text_has_entity,
+                parent: NONE_IDX,
+                first_child: NONE_IDX,
+                last_child: NONE_IDX,
+                next_sibling: NONE_IDX,
+                attr_start: 0,
+                attr_len: 0,
+                depth: d,
+                dropped: false,
+              })
+              append_child(mut nodes, parent_idx, child_idx)
+            } else {
+              truncated = true
+            }
+          }
+          text_has_entity = false
+          state = .TagOpen
+        } else if b == 38 {
+          text_has_entity = true
+        }
+        i += 1
+      },
+      .TagOpen => {
+        if b == 47 {
+          tag_start = i + 1
+          state = .CloseTagName
+          i += 1
+        } else if b == 33 {
+          state = .CommentOrDoctype
+          i += 1
+        } else if b == 63 {
+          state = .CommentOrDoctype
+          i += 1
+        } else if is_ascii_alpha(b) {
+          tag_start = i
+          tag_end = i
+          self_closing = false
+          attr_start_idx = attrs.len()
+          attr_count = 0
+          attr_bytes = 0
+          seen_attrs = std.SecureMap.new()?
+          state = .TagName
+          i += 1
+        } else {
+          text_start = i - 1
+          state = .Data
+        }
+      },
+      .CommentOrDoctype => {
+        let rest = (input)[i..n]
+        if std.text.starts_with(rest, "-->") {
+          i += 3
+          text_start = i
+          state = .Data
+        } else if std.text.starts_with(rest, "->") {
+          // Handle abrupt comments like <!--> and <!--->.
+          i += 2
+          text_start = i
+          state = .Data
+        } else if std.text.starts_with(rest, "--") {
+          i += 2
+          state = .CommentBody
+        } else if std.text.starts_with(rest, "[CDATA[") {
+          i += 7
+          state = .CdataBody
+        } else if b == 62 {
+          i += 1
+          text_start = i
+          state = .Data
+        } else {
+          i += 1
+        }
+      },
+      .CommentBody => {
+        let rest = (input)[i..n]
+        if std.text.starts_with(rest, "-->") {
+          i += 3
+          text_start = i
+          state = .Data
+        } else {
+          i += 1
+        }
+      },
+      .CdataBody => {
+        let rest = (input)[i..n]
+        if std.text.starts_with(rest, "]]>") {
+          i += 3
+          text_start = i
+          state = .Data
+        } else {
+          i += 1
+        }
+      },
+      .TagName => {
+        if is_ascii_ws(b) {
+          tag_end = i
+          state = .BeforeAttrName
+          i += 1
+        } else if b == 47 {
+          tag_end = i
+          self_closing = true
+          state = .BeforeAttrName
+          i += 1
+        } else if b == 62 {
+          tag_end = i
+          let tname = ascii_lower((input)[tag_start..tag_end])
+          if tname == "template" && !self_closing {
+            in_template_depth += 1
+          } else if in_template_depth == 0 {
+            if open_stack.len() > 1 {
+              let top_idx = open_stack[open_stack.len() - 1]
+              let top_name = ascii_lower(span_slice(input, nodes[top_idx.to_u64()].tag_span))
+              if is_implicit_peer(top_name, tname) {
+                try { let _ = open_stack.pop()? } catch { _ => {} }
+              }
+            }
+            if nodes.len() < MAX_DOM_NODES && open_stack.len() < MAX_DOM_DEPTH {
+              let child_idx = nodes.len().to_u32()
+              let parent_idx = open_stack[open_stack.len() - 1]
+              let d = nodes[parent_idx.to_u64()].depth + 1
+              nodes.push(Node {
+                kind: .Element,
+                tag_span: Span { start: tag_start.to_u32(), end: tag_end.to_u32() },
+                text_span: Span { start: 0, end: 0 },
+                has_entity: false,
+                parent: NONE_IDX,
+                first_child: NONE_IDX,
+                last_child: NONE_IDX,
+                next_sibling: NONE_IDX,
+                attr_start: attr_start_idx.to_u32(),
+                attr_len: attr_count.to_u32(),
+                depth: d,
+                dropped: false,
+              })
+              append_child(mut nodes, parent_idx, child_idx)
+              if !is_void_tag(tname) && !self_closing {
+                open_stack.push(child_idx)
+              }
+            } else {
+              truncated = true
+            }
+          }
+          i += 1
+          text_start = i
+          if is_raw_text_tag(tname) && !self_closing {
+            raw_end_tag = tname
+            state = .RawText
+          } else if is_rcdata_tag(tname) && !self_closing {
+            raw_end_tag = tname
+            state = .RcData
+          } else {
+            state = .Data
+          }
+        } else {
+          i += 1
+        }
+      },
+      .BeforeAttrName => {
+        if is_ascii_ws(b) {
+          i += 1
+        } else if b == 47 {
+          self_closing = true
+          i += 1
+        } else if b == 62 {
+          let tname = ascii_lower((input)[tag_start..tag_end])
+          if tname == "template" && !self_closing {
+            in_template_depth += 1
+          } else if in_template_depth == 0 {
+            if open_stack.len() > 1 {
+              let top_idx = open_stack[open_stack.len() - 1]
+              let top_name = ascii_lower(span_slice(input, nodes[top_idx.to_u64()].tag_span))
+              if is_implicit_peer(top_name, tname) {
+                try { let _ = open_stack.pop()? } catch { _ => {} }
+              }
+            }
+            if nodes.len() < MAX_DOM_NODES && open_stack.len() < MAX_DOM_DEPTH {
+              let child_idx = nodes.len().to_u32()
+              let parent_idx = open_stack[open_stack.len() - 1]
+              let d = nodes[parent_idx.to_u64()].depth + 1
+              nodes.push(Node {
+                kind: .Element,
+                tag_span: Span { start: tag_start.to_u32(), end: tag_end.to_u32() },
+                text_span: Span { start: 0, end: 0 },
+                has_entity: false,
+                parent: NONE_IDX,
+                first_child: NONE_IDX,
+                last_child: NONE_IDX,
+                next_sibling: NONE_IDX,
+                attr_start: attr_start_idx.to_u32(),
+                attr_len: attr_count.to_u32(),
+                depth: d,
+                dropped: false,
+              })
+              append_child(mut nodes, parent_idx, child_idx)
+              if !is_void_tag(tname) && !self_closing {
+                open_stack.push(child_idx)
+              }
+            } else {
+              truncated = true
+            }
+          }
+          i += 1
+          text_start = i
+          if is_raw_text_tag(tname) && !self_closing {
+            raw_end_tag = tname
+            state = .RawText
+          } else if is_rcdata_tag(tname) && !self_closing {
+            raw_end_tag = tname
+            state = .RcData
+          } else {
+            state = .Data
+          }
+        } else {
+          cur_attr_name = Span { start: i.to_u32(), end: i.to_u32() }
+          cur_attr_has_entity = false
+          state = .AttrName
+          i += 1
+        }
+      },
+      .AttrName => {
+        if b == 61 {
+          cur_attr_name.end = i.to_u32()
+          state = .BeforeAttrValue
+          i += 1
+        } else if is_ascii_ws(b) {
+          cur_attr_name.end = i.to_u32()
+          state = .AfterAttrName
+          i += 1
+        } else if b == 47 || b == 62 {
+          cur_attr_name.end = i.to_u32()
+          attr_count = push_attr(
+            input,
+            mut attrs,
+            mut seen_attrs,
+            cur_attr_name,
+            Span { start: i.to_u32(), end: i.to_u32() },
+            false,
+            true,
+            attr_count,
+            mut attr_bytes,
+          )
+          state = .BeforeAttrName
+        } else {
+          i += 1
+        }
+      },
+      .AfterAttrName => {
+        if is_ascii_ws(b) {
+          i += 1
+        } else if b == 61 {
+          state = .BeforeAttrValue
+          i += 1
+        } else {
+          attr_count = push_attr(
+            input,
+            mut attrs,
+            mut seen_attrs,
+            cur_attr_name,
+            Span { start: i.to_u32(), end: i.to_u32() },
+            false,
+            true,
+            attr_count,
+            mut attr_bytes,
+          )
+          state = .BeforeAttrName
+        }
+      },
+      .BeforeAttrValue => {
+        if is_ascii_ws(b) {
+          i += 1
+        } else if b == 34 {
+          cur_attr_val_start = i + 1
+          cur_attr_has_entity = false
+          state = .AttrValueDouble
+          i += 1
+        } else if b == 39 {
+          cur_attr_val_start = i + 1
+          cur_attr_has_entity = false
+          state = .AttrValueSingle
+          i += 1
+        } else if b == 62 {
+          attr_count = push_attr(
+            input,
+            mut attrs,
+            mut seen_attrs,
+            cur_attr_name,
+            Span { start: i.to_u32(), end: i.to_u32() },
+            false,
+            false,
+            attr_count,
+            mut attr_bytes,
+          )
+          state = .BeforeAttrName
+        } else {
+          cur_attr_val_start = i
+          cur_attr_has_entity = b == 38
+          state = .AttrValueUnquoted
+          i += 1
+        }
+      },
+      .AttrValueDouble => {
+        if b == 34 {
+          attr_count = push_attr(
+            input,
+            mut attrs,
+            mut seen_attrs,
+            cur_attr_name,
+            Span { start: cur_attr_val_start.to_u32(), end: i.to_u32() },
+            cur_attr_has_entity,
+            false,
+            attr_count,
+            mut attr_bytes,
+          )
+          state = .BeforeAttrName
+        } else if b == 38 {
+          cur_attr_has_entity = true
+        }
+        i += 1
+      },
+      .AttrValueSingle => {
+        if b == 39 {
+          attr_count = push_attr(
+            input,
+            mut attrs,
+            mut seen_attrs,
+            cur_attr_name,
+            Span { start: cur_attr_val_start.to_u32(), end: i.to_u32() },
+            cur_attr_has_entity,
+            false,
+            attr_count,
+            mut attr_bytes,
+          )
+          state = .BeforeAttrName
+        } else if b == 38 {
+          cur_attr_has_entity = true
+        }
+        i += 1
+      },
+      .AttrValueUnquoted => {
+        if is_ascii_ws(b) || b == 62 {
+          attr_count = push_attr(
+            input,
+            mut attrs,
+            mut seen_attrs,
+            cur_attr_name,
+            Span { start: cur_attr_val_start.to_u32(), end: i.to_u32() },
+            cur_attr_has_entity,
+            false,
+            attr_count,
+            mut attr_bytes,
+          )
+          state = .BeforeAttrName
+        } else if b == 38 {
+          cur_attr_has_entity = true
+          i += 1
+        } else {
+          i += 1
+        }
+      },
+      .CloseTagName => {
+        if b == 62 {
+          let close_name = ascii_lower(std.text.trim((input)[tag_start..i]))
+          if close_name == "template" {
+            if in_template_depth > 0 {
+              in_template_depth -= 1
+            }
+          } else if in_template_depth == 0 {
+            // Bounded top-down stack unwind (<= 64) for orphan close tags.
+            let steps: u64 = 0
+            let matched = false
+            let search = open_stack.len()
+            while search > 1 && steps < MAX_CLOSE_UNWIND {
+              search -= 1
+              steps += 1
+              let idx = open_stack[search]
+              let open_name = ascii_lower(span_slice(input, nodes[idx.to_u64()].tag_span))
+              if open_name == close_name {
+                while open_stack.len() > search {
+                  try { let _ = open_stack.pop()? } catch { _ => {} }
+                }
+                matched = true
+                break
+              }
+            }
+            if !matched {
+              // Orphan close tag safely ignored without corrupting the open stack.
+            }
+          }
+          i += 1
+          text_start = i
+          state = .Data
+        } else {
+          i += 1
+        }
+      },
+      .RawText => {
+        if b == 60 && i + 2 + raw_end_tag.len() < n {
+          let candidate = ascii_lower((input)[i..i + 2 + raw_end_tag.len()])
+          if candidate == "</$raw_end_tag" {
+            let gt = std.text.find((input)[i..n], ">") ?? 0
+            i = i + gt + 1
+            text_start = i
+            state = .Data
+            continue
+          }
+        }
+        i += 1
+      },
+      .RcData => {
+        if b == 38 {
+          text_has_entity = true
+        }
+        if b == 60 && i + 2 + raw_end_tag.len() < n {
+          let candidate = ascii_lower((input)[i..i + 2 + raw_end_tag.len()])
+          if candidate == "</$raw_end_tag" {
+            if i > text_start && in_template_depth == 0 && nodes.len() < MAX_DOM_NODES {
+              let child_idx = nodes.len().to_u32()
+              let parent_idx = open_stack[open_stack.len() - 1]
+              let d = nodes[parent_idx.to_u64()].depth + 1
+              nodes.push(Node {
+                kind: .Text,
+                tag_span: Span { start: 0, end: 0 },
+                text_span: Span { start: text_start.to_u32(), end: i.to_u32() },
+                has_entity: text_has_entity,
+                parent: NONE_IDX,
+                first_child: NONE_IDX,
+                last_child: NONE_IDX,
+                next_sibling: NONE_IDX,
+                attr_start: 0,
+                attr_len: 0,
+                depth: d,
+                dropped: false,
+              })
+              append_child(mut nodes, parent_idx, child_idx)
+            }
+            text_has_entity = false
+            let gt = std.text.find((input)[i..n], ">") ?? 0
+            i = i + gt + 1
+            text_start = i
+            try { let _ = open_stack.pop()? } catch { _ => {} }
+            state = .Data
+            continue
+          }
+        }
+        i += 1
+      },
+    }
+  }
+
+  let doc = ArenaDoc {
+    source: input.clone(),
+    nodes,
+    attrs,
+    root: 0,
+    truncated,
+    meta: PageMeta {
+      title: "",
+      description: "",
+      canonical_url: "",
+      base_url: "",
+      og_title: "",
+      og_description: "",
+      og_image: "",
+    },
+  }
+  extract_metadata(mut doc)
+  doc
+}
+
+/// Extract document metadata (`title`, `description`, `canonical_url`, `og:*`, `base_url`) from the arena.
+pub fn extract_metadata(mut doc: ArenaDoc) {
+  let count = doc.nodes.len()
+  for i in 0..count {
+    let idx = i.to_u32()
+    let node = doc.nodes[i]
+    match node.kind {
+      .Element => {
+        let tag = get_tag(doc, idx)
+        if tag == "title" && doc.meta.title.len() == 0 && node.first_child != NONE_IDX {
+          let first = doc.nodes[node.first_child.to_u64()]
+          match first.kind {
+            .Text => {
+              doc.meta.title = std.text.trim(get_text(doc, node.first_child))
+            },
+            _ => {},
+          }
+        } else if tag == "base" && doc.meta.base_url.len() == 0 {
+          match get_attr(doc, idx, "href") {
+            .Some(h) => { doc.meta.base_url = std.text.trim(h) },
+            .None => {},
+          }
+        } else if tag == "link" && doc.meta.canonical_url.len() == 0 {
+          let rel = ascii_lower(get_attr(doc, idx, "rel") ?? "")
+          if rel == "canonical" {
+            doc.meta.canonical_url = std.text.trim(get_attr(doc, idx, "href") ?? "")
+          }
+        } else if tag == "meta" {
+          let name = ascii_lower(get_attr(doc, idx, "name") ?? "")
+          let prop = ascii_lower(get_attr(doc, idx, "property") ?? "")
+          let content = std.text.trim(get_attr(doc, idx, "content") ?? "")
+          if name == "description" && doc.meta.description.len() == 0 {
+            doc.meta.description = content
+          } else if prop == "og:title" && doc.meta.og_title.len() == 0 {
+            doc.meta.og_title = content
+          } else if prop == "og:description" && doc.meta.og_description.len() == 0 {
+            doc.meta.og_description = content
+          } else if prop == "og:image" && doc.meta.og_image.len() == 0 {
+            doc.meta.og_image = content
+          }
+        }
+      },
+      _ => {},
+    }
+  }
+}

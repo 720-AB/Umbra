@@ -1,0 +1,515 @@
+namespace umbra.session
+
+const MIN_CONCURRENCY: u64 = 1
+const DEFAULT_CONCURRENCY: u64 = 8
+const MAX_CONCURRENCY: u64 = 64
+const HOST_MIN_INTERVAL_MS: u64 = 500
+const HOST_MAX_IN_FLIGHT: u64 = 2
+
+@derive(Copy, Eq, Show)
+pub struct HostRateEntry {
+  pub last_start_ms: u64,
+  pub in_flight: u64,
+}
+
+/// Isolated per-session state (RFC 6265 cookie jar, history stack, refs, forms, robots cache).
+pub struct SessionState {
+  pub id: str,
+  pub user_agent: str,
+  pub allow_private: bool,
+  pub ignore_robots: bool,
+  pub cache_dir: str,
+  pub cookies: umbra.cookies_forms.CookieJar,
+  pub history: Vec<str>,
+  pub current_url: str,
+  pub current_status: u16,
+  pub current_title: str,
+  pub current_markdown: str,
+  pub current_doc: Option<umbra.html_parser.ArenaDoc>,
+  pub prev_refs: Vec<umbra.refs.ActionRef>,
+  pub current_refs: Vec<umbra.refs.ActionRef>,
+  pub current_forms: Vec<umbra.cookies_forms.HtmlForm>,
+  pub robots_cache: std.SecureMap<str, umbra.http_client.RobotsEntry>,
+  pub last_signals: Vec<str>,
+  pub last_etag: str,
+  pub last_modified: str,
+  pub last_content_hash: str,
+  pub last_unchanged: bool,
+  pub last_markdown_negotiated: bool,
+  pub last_diff_added: u64,
+  pub last_diff_removed: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ScrapeRecord {
+  pub url: str,
+  pub ok: bool,
+  pub unchanged: bool,
+  pub markdown_negotiated: bool,
+  pub status: u16,
+  pub title: str,
+  pub markdown: str,
+  pub etag: str,
+  pub last_modified: str,
+  pub content_hash: str,
+  pub diff_added_lines: u64,
+  pub diff_removed_lines: u64,
+  pub prompt_injection_signals: Vec<str>,
+  pub ref_count: u64,
+  pub link_count: u64,
+  pub error_code: str,
+  pub error_message: str,
+}
+
+pub fn new_session(id: str, user_agent: str, allow_private: bool, ignore_robots: bool) -> SessionState needs { std.sys.Random } fails { std.sys.IoError } {
+  new_session_with_cache(id, user_agent, allow_private, ignore_robots, "")?
+}
+
+pub fn new_session_with_cache(
+  id: str,
+  user_agent: str,
+  allow_private: bool,
+  ignore_robots: bool,
+  cache_dir: str,
+) -> SessionState needs { std.sys.Random } fails { std.sys.IoError } {
+  SessionState {
+    id: id.clone(),
+    user_agent: user_agent.clone(),
+    allow_private,
+    ignore_robots,
+    cache_dir: cache_dir.clone(),
+    cookies: umbra.cookies_forms.new_jar()?,
+    history: [],
+    current_url: "",
+    current_status: 0,
+    current_title: "",
+    current_markdown: "",
+    current_doc: .None,
+    prev_refs: [],
+    current_refs: [],
+    current_forms: [],
+    robots_cache: std.SecureMap.new()?,
+    last_signals: [],
+    last_etag: "",
+    last_modified: "",
+    last_content_hash: "",
+    last_unchanged: false,
+    last_markdown_negotiated: false,
+    last_diff_added: 0,
+    last_diff_removed: 0,
+  }
+}
+
+pub fn reset_session(mut session: SessionState) needs { std.sys.Random } fails { std.sys.IoError } {
+  session.cookies = umbra.cookies_forms.new_jar()?
+  session.history = []
+  session.current_url = ""
+  session.current_status = 0
+  session.current_title = ""
+  session.current_markdown = ""
+  session.current_doc = .None
+  session.prev_refs = []
+  session.current_refs = []
+  session.current_forms = []
+  session.robots_cache = std.SecureMap.new()?
+  session.last_signals = []
+  session.last_etag = ""
+  session.last_modified = ""
+  session.last_content_hash = ""
+  session.last_unchanged = false
+  session.last_markdown_negotiated = false
+  session.last_diff_added = 0
+  session.last_diff_removed = 0
+}
+
+pub fn clamp_concurrency(requested: u64) -> u64 {
+  if requested == 0 { DEFAULT_CONCURRENCY } else if requested < MIN_CONCURRENCY { MIN_CONCURRENCY } else if requested > MAX_CONCURRENCY { MAX_CONCURRENCY } else { requested }
+}
+
+pub fn error_code_string(code: umbra.http_client.FetchErrorCode) -> str {
+  match code {
+    .SsrfBlocked => "SSRF_BLOCKED",
+    .InvalidScheme => "INVALID_SCHEME",
+    .RedirectLimit => "REDIRECT_LIMIT",
+    .RedirectLoop => "REDIRECT_LOOP",
+    .Timeout => "TIMEOUT",
+    .ContentTypeDenied => "CONTENT_TYPE_DENIED",
+    .BodyTooLarge => "BODY_TOO_LARGE",
+    .RobotsDisallowed => "ROBOTS_DISALLOWED",
+    .NetworkError => "NETWORK_ERROR",
+    .HttpStatusError => "HTTP_STATUS_ERROR",
+  }
+}
+
+/// Consistent exit codes:
+/// 0 = ok, 1 = runtime/network error, 2 = usage/bad args, 3 = SSRF/policy blocked, 4 = unchanged/304.
+pub fn exit_code_for_record(rec: ScrapeRecord) -> u8 {
+  if rec.unchanged {
+    return 4
+  }
+  if rec.ok {
+    return 0
+  }
+  if rec.error_code == "SSRF_BLOCKED" || rec.error_code == "ROBOTS_DISALLOWED" {
+    return 3
+  }
+  if rec.error_code == "INVALID_SCHEME" {
+    return 2
+  }
+  1
+}
+
+fn empty_error_record(url: str, code: str, message: str, status: u16) -> ScrapeRecord {
+  ScrapeRecord {
+    url: url.clone(),
+    ok: false,
+    unchanged: false,
+    markdown_negotiated: false,
+    status,
+    title: "",
+    markdown: "",
+    etag: "",
+    last_modified: "",
+    content_hash: "",
+    diff_added_lines: 0,
+    diff_removed_lines: 0,
+    prompt_injection_signals: [],
+    ref_count: 0,
+    link_count: 0,
+    error_code: code.clone(),
+    error_message: message.clone(),
+  }
+}
+
+pub fn try_acquire_host_slot(mut table: std.SecureMap<str, HostRateEntry>, host: str, now_ms: u64) -> bool {
+  match table.get_view(host) {
+    .Some(entry) => {
+      if entry.in_flight >= HOST_MAX_IN_FLIGHT || now_ms < entry.last_start_ms + HOST_MIN_INTERVAL_MS {
+        return false
+      }
+      table.insert(host.clone(), HostRateEntry { last_start_ms: now_ms, in_flight: entry.in_flight + 1 })
+      true
+    },
+    .None => {
+      table.insert(host.clone(), HostRateEntry { last_start_ms: now_ms, in_flight: 1 })
+      true
+    },
+  }
+}
+
+pub fn release_host_slot(mut table: std.SecureMap<str, HostRateEntry>, host: str) {
+  match table.get_view(host) {
+    .Some(entry) => {
+      let next = if entry.in_flight > 0 { entry.in_flight - 1 } else { 0 }
+      table.insert(host.clone(), HostRateEntry { last_start_ms: entry.last_start_ms, in_flight: next })
+    },
+    .None => {},
+  }
+}
+
+/// Core pure-HTTP request driver used by `navigate`, `click_ref`, and `fill_and_submit`.
+pub fn execute_request(
+  mut session: SessionState,
+  method: str,
+  raw_url: str,
+  post_body: str,
+  push_history: bool,
+) -> ScrapeRecord needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+  let redacted = umbra.net_guard.redact_url(raw_url)
+  let now_ms = std.sys.Clock.now() / 1_000_000
+  let cached: Option<umbra.cache.CacheEntry> = if method == "GET" && session.cache_dir.len() > 0 {
+    umbra.cache.load_entry(session.cache_dir, raw_url)
+  } else {
+    .None
+  }
+  let inm = match cached { .Some(e) => e.etag.clone(), .None => "" }
+  let ims = match cached { .Some(e) => e.last_modified.clone(), .None => "" }
+
+  let resp = try {
+    let target = try {
+      umbra.net_guard.validate_url(raw_url, session.allow_private)?
+    } catch {
+      gerr => fail umbra.http_client.map_guard_error(gerr),
+    }
+    umbra.http_client.check_robots_cache(
+      mut session.robots_cache,
+      target.origin,
+      target.path,
+      now_ms,
+      session.ignore_robots,
+    )?
+    let cookie_hdr = umbra.cookies_forms.cookie_header_for(
+      session.cookies,
+      target.scheme,
+      target.host,
+      target.path,
+      now_ms,
+    )
+    umbra.http_client.fetch_with_redirects_conditional(
+      method,
+      raw_url,
+      cookie_hdr,
+      "",
+      inm,
+      ims,
+      post_body,
+      session.user_agent,
+      session.allow_private,
+    )?
+  } catch {
+    fail => return empty_error_record(redacted, error_code_string(fail.code), fail.message, 0),
+  }
+
+  // Handle conditional 304 Not Modified cleanly without re-parsing.
+  if resp.status == 304 {
+    session.current_url = resp.url.clone()
+    session.current_status = 304
+    session.last_unchanged = true
+    session.last_diff_added = 0
+    session.last_diff_removed = 0
+    let prev_hash = match cached { .Some(e) => e.content_hash.clone(), .None => "" }
+    let prev_md = match cached { .Some(e) => e.markdown.clone(), .None => "" }
+    session.current_markdown = prev_md.clone()
+    session.last_content_hash = prev_hash.clone()
+    return ScrapeRecord {
+      url: redacted.clone(),
+      ok: true,
+      unchanged: true,
+      markdown_negotiated: false,
+      status: 304,
+      title: session.current_title.clone(),
+      markdown: prev_md,
+      etag: inm,
+      last_modified: ims,
+      content_hash: prev_hash,
+      diff_added_lines: 0,
+      diff_removed_lines: 0,
+      prompt_injection_signals: [],
+      ref_count: 0,
+      link_count: 0,
+      error_code: "",
+      error_message: "",
+    }
+  }
+
+  // Persist any Set-Cookie headers strictly into this session's CookieJar.
+  if resp.set_cookies.len() > 0 {
+    let final_t = try {
+      umbra.net_guard.validate_url(resp.url, session.allow_private)?
+    } catch {
+      _ => umbra.net_guard.ValidatedUrl { scheme: "http", host: "", port: 80, path: "/", query: "", origin: "", redacted: redacted.clone() },
+    }
+    if final_t.host.len() > 0 {
+      for sc in resp.set_cookies {
+        umbra.cookies_forms.store_set_cookie(mut session.cookies, sc, final_t.host, final_t.path, now_ms)
+      }
+    }
+  }
+
+  if resp.status >= 400 {
+    return empty_error_record(redacted, "HTTP_STATUS_ERROR", "HTTP ${resp.status}", resp.status)
+  }
+
+  let signals = umbra.sanitize.detect_injection_signals(resp.body)
+  let md = ""
+  let title = ""
+  let ref_count: u64 = 0
+  let link_count: u64 = 0
+  let is_md = umbra.http_client.is_markdown_content_type(resp.content_type)
+
+  if is_md {
+    // Server honored `Accept: text/markdown` — skip HTML parsing entirely.
+    md = umbra.sanitize.strip_invisible_chars(resp.body)
+    session.prev_refs = session.current_refs.clone()
+    session.current_refs = []
+    session.current_forms = []
+    session.current_doc = .None
+  } else {
+    let doc = try {
+      umbra.html_parser.parse_html(resp.body)?
+    } catch {
+      _ => return empty_error_record(redacted, "BODY_TOO_LARGE", "HTML exceeded 4 MiB cap", resp.status),
+    }
+    title = umbra.sanitize.strip_invisible_chars(doc.meta.title)
+    let links = umbra.markdown.extract_links_categorized(doc, resp.url)
+    let refs = umbra.refs.extract_refs(doc, resp.url)
+    let forms = umbra.cookies_forms.extract_forms(doc, resp.url)
+    md = umbra.sanitize.strip_invisible_chars(umbra.markdown.to_markdown(mut doc, resp.url))
+    ref_count = refs.len()
+    link_count = links.len()
+    session.prev_refs = session.current_refs.clone()
+    session.current_refs = refs
+    session.current_forms = forms
+    session.current_doc = .Some(move doc)
+  }
+
+  let new_hash = umbra.cache.fnv1a_64_hex(md)
+  let diff = match cached {
+    .Some(e) => try {
+      umbra.cache.compute_diff(e.markdown, md)?
+    } catch {
+      _ => umbra.cache.DiffSummary { unchanged: false, prev_hash: "", new_hash: new_hash.clone(), added_lines: 0, removed_lines: 0 },
+    },
+    .None => umbra.cache.DiffSummary { unchanged: false, prev_hash: "", new_hash: new_hash.clone(), added_lines: 0, removed_lines: 0 },
+  }
+
+  if method == "GET" && session.cache_dir.len() > 0 {
+    umbra.cache.save_entry(session.cache_dir, umbra.cache.CacheEntry {
+      url: raw_url.clone(),
+      etag: resp.etag.clone(),
+      last_modified: resp.last_modified.clone(),
+      content_hash: new_hash.clone(),
+      markdown: md.clone(),
+      fetched_at_ms: now_ms,
+    })
+  }
+
+  session.current_url = resp.url.clone()
+  session.current_status = resp.status
+  session.current_title = title.clone()
+  session.current_markdown = md.clone()
+  session.last_signals = signals.clone()
+  session.last_etag = resp.etag.clone()
+  session.last_modified = resp.last_modified.clone()
+  session.last_content_hash = new_hash.clone()
+  session.last_unchanged = diff.unchanged
+  session.last_markdown_negotiated = is_md
+  session.last_diff_added = diff.added_lines
+  session.last_diff_removed = diff.removed_lines
+  if push_history {
+    session.history.push(resp.url.clone())
+  }
+
+  ScrapeRecord {
+    url: redacted,
+    ok: true,
+    unchanged: diff.unchanged,
+    markdown_negotiated: is_md,
+    status: resp.status,
+    title,
+    markdown: md,
+    etag: resp.etag.clone(),
+    last_modified: resp.last_modified.clone(),
+    content_hash: new_hash,
+    diff_added_lines: diff.added_lines,
+    diff_removed_lines: diff.removed_lines,
+    prompt_injection_signals: session.last_signals.clone(),
+    ref_count,
+    link_count,
+    error_code: "",
+    error_message: "",
+  }
+}
+
+pub fn navigate(mut session: SessionState, raw_url: str) -> ScrapeRecord needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+  execute_request(mut session, "GET", raw_url, "", true)
+}
+
+/// Go back one step in session history.
+pub fn back(mut session: SessionState) -> ScrapeRecord needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+  if session.history.len() < 2 {
+    return empty_error_record(session.current_url, "NETWORK_ERROR", "no previous history entry", 0)
+  }
+  try { let _ = session.history.pop()? } catch { _ => {} }
+  let prev = session.history[session.history.len() - 1].clone()
+  execute_request(mut session, "GET", prev, "", false)
+}
+
+/// Click a session-scoped ref (`@e1`, `@e2`, ...) if it is a link or form button.
+pub fn click_ref(mut session: SessionState, ref_id: str) -> ScrapeRecord needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+  let target_href = ""
+  let found_href = false
+  let target_form_idx: u64 = 0
+  let found_form = false
+  for r in session.current_refs {
+    if r.ref_id == ref_id {
+      if r.href.len() > 0 {
+        target_href = r.href.clone()
+        found_href = true
+        break
+      }
+      if r.form_index < session.current_forms.len() {
+        target_form_idx = r.form_index
+        found_form = true
+        break
+      }
+    }
+  }
+  if found_href {
+    return execute_request(mut session, "GET", target_href, "", true)
+  }
+  if found_form {
+    let form = session.current_forms[target_form_idx]
+    let method = form.method.clone()
+    let action = form.action.clone()
+    let empty: std.SecureMap<str, str> = try {
+      std.SecureMap.new()?
+    } catch {
+      _ => return empty_error_record(session.current_url, "NETWORK_ERROR", "rng init failed", 0),
+    }
+    let encoded = try {
+      umbra.cookies_forms.encode_form_body(form, empty)?
+    } catch {
+      _ => return empty_error_record(session.current_url, "NETWORK_ERROR", "rng init failed", 0),
+    }
+    if method == "POST" {
+      return execute_request(mut session, "POST", action, encoded, true)
+    }
+    let target = "$action"
+    if encoded.len() > 0 { target.push("?$encoded") }
+    return execute_request(mut session, "GET", target, "", true)
+  }
+  empty_error_record(session.current_url, "NETWORK_ERROR", "ref not found: $ref_id", 0)
+}
+
+/// Fill form fields by name and submit a form referenced by `form_index`.
+pub fn fill_and_submit(
+  mut session: SessionState,
+  form_index: u64,
+  overrides: std.SecureMap<str, str>,
+) -> ScrapeRecord needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+  if form_index >= session.current_forms.len() {
+    return empty_error_record(session.current_url, "NETWORK_ERROR", "form index out of range: $form_index", 0)
+  }
+  let form = session.current_forms[form_index]
+  let method = form.method.clone()
+  let action = form.action.clone()
+  let encoded = try {
+    umbra.cookies_forms.encode_form_body(form, overrides)?
+  } catch {
+    _ => return empty_error_record(session.current_url, "NETWORK_ERROR", "rng init failed", 0),
+  }
+  if method == "POST" {
+    execute_request(mut session, "POST", action, encoded, true)
+  } else {
+    let target = "$action"
+    if encoded.len() > 0 { target.push("?$encoded") }
+    execute_request(mut session, "GET", target, "", true)
+  }
+}
+
+pub fn scrape_batch(
+  urls: Vec<str>,
+  requested_concurrency: u64,
+  user_agent: str,
+  allow_private: bool,
+  ignore_robots: bool,
+  cache_dir: str,
+) -> Vec<ScrapeRecord> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+  let limit = clamp_concurrency(requested_concurrency)
+  let cancel_src = std.tasks.CancelSource.new()
+  let token = cancel_src.token()
+  let results = std.tasks.for_n_bounded(urls.len(), limit) { idx =>
+    if token.is_cancelled() {
+      return empty_error_record(umbra.net_guard.redact_url(urls[idx]), "TIMEOUT", "cancelled", 0)
+    }
+    let isolated = try {
+      new_session_with_cache("scrape-$idx", user_agent, allow_private, ignore_robots, cache_dir)?
+    } catch {
+      _ => return empty_error_record(umbra.net_guard.redact_url(urls[idx]), "NETWORK_ERROR", "rng init failed", 0),
+    }
+    navigate(mut isolated, urls[idx])
+  }
+  std.tasks.CancelSource.close(move cancel_src)
+  results
+}

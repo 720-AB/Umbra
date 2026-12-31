@@ -1,0 +1,265 @@
+namespace umbra.cookies_forms
+
+/// RFC 6265-inspired cookie entry stored strictly inside a single `SessionState`.
+@derive(Eq, Show)
+pub struct Cookie {
+  pub name: str,
+  pub value: str,
+  pub domain: str,
+  pub path: str,
+  pub secure: bool,
+  pub http_only: bool,
+  pub same_site: str,
+  pub expires_at_ms: u64,
+}
+
+/// Per-session cookie jar backed by `std.SecureMap` (zero cross-session bleed).
+pub struct CookieJar {
+  pub entries: std.SecureMap<str, Cookie>,
+}
+
+pub fn new_jar() -> CookieJar needs { std.sys.Random } fails { std.sys.IoError } {
+  CookieJar { entries: std.SecureMap.new()? }
+}
+
+fn cookie_key(domain: str, path: str, name: str) -> str {
+  "${(domain).lower()}|$path|$name"
+}
+
+/// Parse a `Set-Cookie` header value with `Domain`, `Path`, `Secure`, `HttpOnly`, `SameSite`, and `Max-Age`.
+pub fn store_set_cookie(
+  mut jar: CookieJar,
+  header_val: str,
+  req_host: str,
+  req_path: str,
+  now_ms: u64,
+) {
+  let parts = std.text.split(header_val, ";")
+  if parts.len() == 0 {
+    return
+  }
+  let nv = std.text.trim(parts[0])
+  let eq = try {
+    std.text.find(nv, "=")?
+  } catch {
+    _ => return,
+  }
+  let name = std.text.trim((nv)[0..eq]).clone()
+  let value = std.text.trim((nv)[eq + 1..nv.len()]).clone()
+  if name.len() == 0 {
+    return
+  }
+
+  let domain = (req_host).lower()
+  let path = if std.text.starts_with(req_path, "/") {
+    try {
+      let li = std.text.rfind(req_path, "/")?
+      if li == 0 { "/" } else { (req_path)[0..li].clone() }
+    } catch {
+      _ => "/",
+    }
+  } else {
+    "/"
+  }
+  let secure = false
+  let http_only = false
+  let same_site = "Lax"
+  let expires_at_ms: u64 = 0
+
+  for i in 1..parts.len() {
+    let attr = std.text.trim(parts[i])
+    let lower = (attr).lower()
+    if lower == "secure" {
+      secure = true
+    } else if lower == "httponly" {
+      http_only = true
+    } else if std.text.starts_with(lower, "domain=") {
+      let d = (std.text.trim((attr)[7..attr.len()])).lower()
+      if std.text.starts_with(d, ".") {
+        d = (d)[1..d.len()].clone()
+      }
+      // Enforce domain scoping: cookie domain must match or be a parent suffix of req_host.
+      let host_lower = (req_host).lower()
+      if host_lower == d || std.text.ends_with(host_lower, ".$d") {
+        domain = d.clone()
+      } else {
+        return
+      }
+    } else if std.text.starts_with(lower, "path=") {
+      let p = std.text.trim((attr)[5..attr.len()])
+      if std.text.starts_with(p, "/") {
+        path = p.clone()
+      }
+    } else if std.text.starts_with(lower, "samesite=") {
+      same_site = std.text.trim((attr)[9..attr.len()]).clone()
+    } else if std.text.starts_with(lower, "max-age=") {
+      let secs = std.num.parse_u64(std.text.trim((attr)[8..attr.len()])) ?? 0
+      if secs == 0 {
+        jar.entries.remove(cookie_key(domain, path, name))
+        return
+      }
+      expires_at_ms = now_ms + (secs * 1000)
+    }
+  }
+
+  jar.entries.insert(
+    cookie_key(domain, path, name),
+    Cookie { name, value, domain, path, secure, http_only, same_site, expires_at_ms },
+  )
+}
+
+/// Match cookies for a target URL respecting domain, path, `Secure`, and expiry.
+pub fn cookie_header_for(
+  jar: CookieJar,
+  scheme: str,
+  host: str,
+  path: str,
+  now_ms: u64,
+) -> str {
+  let host_l = (host).lower()
+  let pairs: Vec<str> = []
+  for c in jar.entries.values_view() {
+    if c.expires_at_ms > 0 && now_ms > c.expires_at_ms {
+      continue
+    }
+    if c.secure && scheme != "https" {
+      continue
+    }
+    let dom_match = host_l == c.domain || std.text.ends_with(host_l, ".${c.domain}")
+    let path_match = std.text.starts_with(path, c.path)
+    if dom_match && path_match {
+      pairs.push("${c.name}=${c.value}")
+    }
+  }
+  std.text.join(pairs, "; ")
+}
+
+/// Extracted HTML `<form>` field.
+@derive(Eq, Show)
+pub struct FormField {
+  pub name: str,
+  pub value: str,
+  pub kind: str,
+}
+
+/// Extracted HTML `<form>` ready for pure-HTTP GET/POST submission.
+@derive(Eq, Show)
+pub struct HtmlForm {
+  pub index: u64,
+  pub action: str,
+  pub method: str,
+  pub fields: Vec<FormField>,
+}
+
+/// Percent-encode a string for `application/x-www-form-urlencoded`.
+pub fn url_encode(s: str) -> str {
+  let out = ""
+  for i in 0..s.len() {
+    let b = (s).byte(i)
+    let is_unreserved = (b >= 65 && b <= 90)
+      || (b >= 97 && b <= 122)
+      || (b >= 48 && b <= 57)
+      || b == 45 || b == 95 || b == 46 || b == 126
+    if is_unreserved {
+      out.push(std.text.from_scalar((b).to_u32()))
+    } else if b == 32 {
+      out.push("+")
+    } else {
+      let hex_chars = "0123456789ABCDEF"
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 0x0F).to_u64()
+        let hex = "${hex_chars[hi..hi + 1]}${hex_chars[lo..lo + 1]}"
+      out.push("%")
+      out.push(hex)
+    }
+  }
+  out
+}
+
+/// Serialize form fields merged with agent overrides as `application/x-www-form-urlencoded`.
+pub fn encode_form_body(
+  form: HtmlForm,
+  overrides: std.SecureMap<str, str>,
+) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+  let parts: Vec<str> = []
+  let seen: std.SecureMap<str, bool> = std.SecureMap.new()?
+  for f in form.fields {
+    if f.name.len() == 0 {
+      continue
+    }
+    let val = match overrides.get_view(f.name) {
+      .Some(ov) => ov.to_owned(),
+      .None => f.value.clone(),
+    }
+    seen.insert(f.name.clone(), true)
+    parts.push("${url_encode(f.name)}=${url_encode(val)}")
+  }
+  for k in overrides.keys_view() {
+    if !seen.contains_str(k) {
+      match overrides.get_view_str(k) {
+        .Some(v) => parts.push("${url_encode(k)}=${url_encode(v.to_owned())}"),
+        .None => {},
+      }
+    }
+  }
+  std.text.join(parts, "&")
+}
+
+/// Extract all `<form>` elements (action, method, hidden inputs, named fields) from the arena DOM.
+pub fn extract_forms(doc: umbra.html_parser.ArenaDoc, page_url: str) -> Vec<HtmlForm> {
+  let forms: Vec<HtmlForm> = []
+  let base = if doc.meta.base_url.len() > 0 { doc.meta.base_url } else { page_url }
+  let form_idx: u64 = 0
+
+  for i in 0..doc.nodes.len() {
+    let idx = i.to_u32()
+    let node = doc.nodes[i]
+    if node.dropped {
+      continue
+    }
+    match node.kind {
+      .Element => {
+        if umbra.html_parser.get_tag(doc, idx) == "form" {
+          let raw_action = umbra.html_parser.get_attr(doc, idx, "action") ?? page_url
+          let action = umbra.markdown.resolve_safe_url(raw_action, base) ?? page_url
+          let method_raw = umbra.html_parser.ascii_lower(umbra.html_parser.get_attr(doc, idx, "method") ?? "get")
+          let method = if method_raw == "post" { "POST" } else { "GET" }
+          let fields: Vec<FormField> = []
+          collect_form_fields(doc, idx, mut fields)
+          forms.push(HtmlForm { index: form_idx, action, method, fields })
+          form_idx += 1
+        }
+      },
+      _ => {},
+    }
+  }
+  forms
+}
+
+fn collect_form_fields(
+  doc: umbra.html_parser.ArenaDoc,
+  parent_idx: u32,
+  mut fields: Vec<FormField>,
+) {
+  let cur = doc.nodes[parent_idx.to_u64()].first_child
+  while cur != umbra.html_parser.NONE_IDX {
+    let node = doc.nodes[cur.to_u64()]
+    match node.kind {
+      .Element => {
+        let tag = umbra.html_parser.get_tag(doc, cur)
+        if tag == "input" || tag == "textarea" || tag == "select" {
+          let name = umbra.html_parser.get_attr(doc, cur, "name") ?? ""
+          let val = umbra.html_parser.get_attr(doc, cur, "value") ?? ""
+          let kind = umbra.html_parser.ascii_lower(umbra.html_parser.get_attr(doc, cur, "type") ?? tag)
+          if name.len() > 0 {
+            fields.push(FormField { name, value: val, kind })
+          }
+        } else {
+          collect_form_fields(doc, cur, mut fields)
+        }
+      },
+      _ => {},
+    }
+    cur = node.next_sibling
+  }
+}

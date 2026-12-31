@@ -1,0 +1,125 @@
+namespace umbra.cache
+
+/// Persisted cache entry stored per URL key in `--cache-dir`.
+@derive(std.Json, Eq, Show)
+pub struct CacheEntry {
+  pub url: str,
+  pub etag: str,
+  pub last_modified: str,
+  pub content_hash: str,
+  pub markdown: str,
+  pub fetched_at_ms: u64,
+}
+
+/// Compact line-based diff summary returned when polling docs/changelogs repeatedly.
+@derive(std.Json, Eq, Show)
+pub struct DiffSummary {
+  pub unchanged: bool,
+  pub prev_hash: str,
+  pub new_hash: str,
+  pub added_lines: u64,
+  pub removed_lines: u64,
+}
+
+/// Fast non-cryptographic FNV-1a 64-bit hex digest for change detection and cache keys.
+/// Note: intentionally NOT labeled SHA-256; Blood's `std.crypto` is unaudited in v0.0.28.
+@overflow(wrap)
+pub fn fnv1a_64_hex(input: str) -> str {
+  let hash: u64 = 0xcbf29ce484222325
+  let prime: u64 = 0x100000001b3
+  let i: u64 = 0
+  while i < input.len() {
+    let b = (input).byte(i).to_u64()
+    hash = hash ^ b
+    hash = hash * prime
+    i += 1
+  }
+  let hex = "0123456789abcdef"
+  let out = ""
+  let k: u64 = 0
+  while k < 16 {
+    let shift = (15 - k) * 4
+    let nibble = (hash >> shift) & 0x0F
+    out.push((hex)[nibble..nibble + 1])
+    k += 1
+  }
+  out
+}
+
+/// Build the flat JSON cache file path for a URL inside `cache_dir`.
+pub fn cache_path(cache_dir: str, url: str) -> str {
+  let key = fnv1a_64_hex(url)
+  "${cache_dir}/${key}.json"
+}
+
+/// Compute a line-level change summary between cached and freshly fetched Markdown.
+pub fn compute_diff(prev: str, next: str) -> DiffSummary needs { std.sys.Random } fails { std.sys.IoError } {
+  let prev_hash = fnv1a_64_hex(prev)
+  let new_hash = fnv1a_64_hex(next)
+  if prev_hash == new_hash {
+    return DiffSummary {
+      unchanged: true,
+      prev_hash,
+      new_hash,
+      added_lines: 0,
+      removed_lines: 0,
+    }
+  }
+  let prev_set: std.SecureMap<str, bool> = std.SecureMap.new()?
+  let next_set: std.SecureMap<str, bool> = std.SecureMap.new()?
+  let prev_lines = std.text.split(prev, "\n")
+  let next_lines = std.text.split(next, "\n")
+  for l in prev_lines {
+    prev_set.insert(l.clone(), true)
+  }
+  for l in next_lines {
+    next_set.insert(l.clone(), true)
+  }
+  let added: u64 = 0
+  for l in next_lines {
+    if !prev_set.contains_str(l) {
+      added += 1
+    }
+  }
+  let removed: u64 = 0
+  for l in prev_lines {
+    if !next_set.contains_str(l) {
+      removed += 1
+    }
+  }
+  DiffSummary {
+    unchanged: false,
+    prev_hash,
+    new_hash,
+    added_lines: added,
+    removed_lines: removed,
+  }
+}
+
+/// Load a cached entry from disk if present and valid JSON.
+pub fn load_entry(cache_dir: str, url: str) -> Option<CacheEntry> needs { std.sys.Fs } {
+  if cache_dir.len() == 0 {
+    return .None
+  }
+  let path = cache_path(cache_dir, url)
+  try {
+    let raw = std.sys.Fs.read_text(path)?
+    let entry = std.json.decode<CacheEntry>(raw)?
+    .Some(entry)
+  } catch {
+    _ => .None,
+  }
+}
+
+/// Save a cache entry to disk (best-effort; silently ignores unwritable cache paths).
+pub fn save_entry(cache_dir: str, entry: CacheEntry) needs { std.sys.Fs } {
+  if cache_dir.len() == 0 {
+    return
+  }
+  let path = cache_path(cache_dir, entry.url)
+  try {
+    std.sys.write_text(path, std.json.encode(entry))?
+  } catch {
+    _ => {},
+  }
+}

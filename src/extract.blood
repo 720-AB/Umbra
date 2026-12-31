@@ -1,0 +1,175 @@
+namespace umbra.extract
+
+/// Extracted HTML table represented with headers and row cell vectors for clean JSON output.
+@derive(std.Json, Eq, Show)
+pub struct TableData {
+  pub headers: Vec<str>,
+  pub rows: Vec<Vec<str>>,
+}
+
+/// Zero-LLM structured data envelope extracted directly from HTML metadata, JSON-LD, and tables.
+@derive(std.Json, Eq, Show)
+pub struct StructuredData {
+  pub url: str,
+  pub title: str,
+  pub description: str,
+  pub canonical_url: str,
+  pub og_title: str,
+  pub og_description: str,
+  pub og_image: str,
+  pub twitter_card: str,
+  pub twitter_title: str,
+  pub twitter_description: str,
+  pub json_ld: Vec<str>,
+  pub tables: Vec<TableData>,
+}
+
+/// Extract `<script type="application/ld+json">...</script>` blocks with case-insensitive linear scan.
+pub fn extract_json_ld(raw_html: str) -> Vec<str> {
+  let blocks: Vec<str> = []
+  let lower = umbra.html_parser.ascii_lower(raw_html)
+  let n = lower.len()
+  let cursor: u64 = 0
+  while cursor < n {
+    let rest = (lower)[cursor..n]
+    let open_rel = try {
+      std.text.find(rest, "<script")?
+    } catch {
+      _ => break,
+    }
+    let open_pos = cursor + open_rel
+    let open_rest = (lower)[open_pos..n]
+    let gt_rel = try {
+      std.text.find(open_rest, ">")?
+    } catch {
+      _ => break,
+    }
+    let tag_header = (lower)[open_pos..open_pos + gt_rel + 1]
+    let body_start = open_pos + gt_rel + 1
+    let body_rest = (lower)[body_start..n]
+    let close_rel = try {
+      std.text.find(body_rest, "</script")?
+    } catch {
+      _ => break,
+    }
+    if std.text.contains(tag_header, "application/ld+json") {
+      let payload = std.text.trim((raw_html)[body_start..body_start + close_rel])
+      if payload.len() > 0 {
+        blocks.push(umbra.sanitize.strip_invisible_chars(payload))
+      }
+    }
+    cursor = body_start + close_rel + 9
+  }
+  blocks
+}
+
+/// Look up `<meta name="key" content="...">` or `<meta property="key" content="...">`.
+pub fn extract_meta_value(doc: umbra.html_parser.ArenaDoc, key: str) -> str {
+  let target = umbra.html_parser.ascii_lower(key)
+  for i in 0..doc.nodes.len() {
+    let idx = i.to_u32()
+    let node = doc.nodes[i]
+    match node.kind {
+      .Element => {
+        if umbra.html_parser.get_tag(doc, idx) == "meta" {
+          let name = umbra.html_parser.ascii_lower(umbra.html_parser.get_attr(doc, idx, "name") ?? "")
+          let prop = umbra.html_parser.ascii_lower(umbra.html_parser.get_attr(doc, idx, "property") ?? "")
+          if name == target || prop == target {
+            return umbra.sanitize.strip_invisible_chars(umbra.html_parser.get_attr(doc, idx, "content") ?? "")
+          }
+        }
+      },
+      _ => {},
+    }
+  }
+  ""
+}
+
+/// Collect text cells from direct `<th>` / `<td>` children of a `<tr>` element.
+fn collect_row_cells(doc: umbra.html_parser.ArenaDoc, tr_idx: u32, want_th: bool) -> Vec<str> {
+  let cells: Vec<str> = []
+  let child = doc.nodes[tr_idx.to_u64()].first_child
+  let none_idx: u32 = 4294967295
+  while child != none_idx {
+    let cnode = doc.nodes[child.to_u64()]
+    match cnode.kind {
+      .Element => {
+        let tag = umbra.html_parser.get_tag(doc, child)
+        if (want_th && tag == "th") || (!want_th && tag == "td") {
+          let txt = ""
+          umbra.markdown.collect_inline_text(doc, child, mut txt)
+          cells.push(umbra.sanitize.strip_invisible_chars(std.text.trim(txt)))
+        }
+      },
+      _ => {},
+    }
+    child = cnode.next_sibling
+  }
+  cells
+}
+
+/// Extract HTML `<table>` elements into structured headers + rows arrays.
+pub fn extract_tables(doc: umbra.html_parser.ArenaDoc) -> Vec<TableData> {
+  let tables: Vec<TableData> = []
+  let none_idx: u32 = 4294967295
+  for i in 0..doc.nodes.len() {
+    let idx = i.to_u32()
+    let node = doc.nodes[i]
+    if node.dropped { continue }
+    match node.kind {
+      .Element => {
+        if umbra.html_parser.get_tag(doc, idx) == "table" {
+          let headers: Vec<str> = []
+          let rows: Vec<Vec<str>> = []
+          let j = i + 1
+          while j < doc.nodes.len() {
+            let j_idx = j.to_u32()
+            let jnode = doc.nodes[j]
+            if jnode.depth <= node.depth { break }
+            match jnode.kind {
+              .Element => {
+                if umbra.html_parser.get_tag(doc, j_idx) == "tr" {
+                  let th_cells = collect_row_cells(doc, j_idx, true)
+                  if th_cells.len() > 0 && headers.len() == 0 {
+                    headers = th_cells
+                  } else {
+                    let td_cells = collect_row_cells(doc, j_idx, false)
+                    if td_cells.len() > 0 {
+                      rows.push(td_cells)
+                    }
+                  }
+                }
+              },
+              _ => {},
+            }
+            j += 1
+          }
+          if headers.len() > 0 || rows.len() > 0 {
+            tables.push(TableData { headers, rows })
+          }
+          let _ = none_idx
+        }
+      },
+      _ => {},
+    }
+  }
+  tables
+}
+
+/// Extract all structured metadata (JSON-LD, OpenGraph, Twitter Cards, canonical, tables) with zero LLM call.
+pub fn extract_structured(doc: umbra.html_parser.ArenaDoc, page_url: str) -> StructuredData {
+  StructuredData {
+    url: page_url.clone(),
+    title: umbra.sanitize.strip_invisible_chars(doc.meta.title),
+    description: umbra.sanitize.strip_invisible_chars(doc.meta.description),
+    canonical_url: doc.meta.canonical_url.clone(),
+    og_title: umbra.sanitize.strip_invisible_chars(doc.meta.og_title),
+    og_description: umbra.sanitize.strip_invisible_chars(doc.meta.og_description),
+    og_image: doc.meta.og_image.clone(),
+    twitter_card: extract_meta_value(doc, "twitter:card"),
+    twitter_title: extract_meta_value(doc, "twitter:title"),
+    twitter_description: extract_meta_value(doc, "twitter:description"),
+    json_ld: extract_json_ld(doc.source),
+    tables: extract_tables(doc),
+  }
+}

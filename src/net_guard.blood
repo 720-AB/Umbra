@@ -1,0 +1,438 @@
+namespace umbra.net_guard
+
+/// Normalized URL components after scheme, userinfo, and bypass validation.
+@derive(Eq, Show)
+pub struct ValidatedUrl {
+  pub scheme: str,
+  pub host: str,
+  pub port: u16,
+  pub path: str,
+  pub query: str,
+  pub origin: str,
+  pub redacted: str,
+}
+
+/// Deterministic error codes emitted by `net_guard`.
+@derive(Eq, Show)
+pub enum GuardError {
+  InvalidScheme(str),
+  InvalidUrl(str),
+  SsrfBlocked(str),
+  UserinfoRejected(str),
+  AmbiguousIpRejected(str),
+}
+
+/// Canonical 4-octet IPv4 address.
+@derive(Copy, Eq, Show)
+pub struct Ipv4 {
+  pub a: u8,
+  pub b: u8,
+  pub c: u8,
+  pub d: u8,
+}
+
+/// Canonical 8-group (16-bit each) IPv6 address for exact CIDR matching.
+@derive(Copy, Eq, Show)
+pub struct Ipv6 {
+  pub g0: u16,
+  pub g1: u16,
+  pub g2: u16,
+  pub g3: u16,
+  pub g4: u16,
+  pub g5: u16,
+  pub g6: u16,
+  pub g7: u16,
+}
+
+fn parse_digit(b: u8) -> Option<u64> {
+  if b >= 48 && b <= 57 {
+    .Some((b - 48).to_u64())
+  } else {
+    .None
+  }
+}
+
+fn is_hex_prefix(s: str) -> bool {
+  let lower = (s).lower()
+  std.text.starts_with(lower, "0x")
+}
+
+/// Reject decimal-only (`2130706433`), octal (`0177.0.0.1`), or hex (`0x7f000001`) IPv4 obfuscation.
+pub fn is_obfuscated_ip(host: str) -> bool {
+  if host.len() == 0 {
+    return false
+  }
+  if is_hex_prefix(host) {
+    return true
+  }
+  let all_digits = true
+  for i in 0..host.len() {
+    let b = (host).byte(i)
+    if b < 48 || b > 57 {
+      all_digits = false
+    }
+  }
+  if all_digits {
+    return true
+  }
+  let parts = std.text.split(host, ".")
+  if parts.len() >= 2 && parts.len() <= 4 {
+    for part in parts {
+      if is_hex_prefix(part) {
+        return true
+      }
+      if part.len() > 1 && (part).byte(0) == 48 {
+        let numeric = true
+        for j in 0..part.len() {
+          let ch = (part).byte(j)
+          if ch < 48 || ch > 57 {
+            numeric = false
+          }
+        }
+        if numeric {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+/// Parse a strict dotted-quad IPv4 literal (each octet 0..255, no leading zeros).
+pub fn parse_ipv4(host: str) -> Option<Ipv4> {
+  let parts = std.text.split(host, ".")
+  if parts.len() != 4 {
+    return .None
+  }
+  let octets: Vec<u8> = []
+  for part in parts {
+    if part.len() == 0 || part.len() > 3 {
+      return .None
+    }
+    if part.len() > 1 && (part).byte(0) == 48 {
+      return .None
+    }
+    let val: u64 = 0
+    for i in 0..part.len() {
+      match parse_digit((part).byte(i)) {
+        .Some(d) => { val = val * 10 + d },
+        .None => return .None,
+      }
+    }
+    if val > 255 {
+      return .None
+    }
+    octets.push(val.to_u8())
+  }
+  .Some(Ipv4 { a: octets[0], b: octets[1], c: octets[2], d: octets[3] })
+}
+
+/// Complete IPv4 special-purpose SSRF blocklist:
+/// `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`,
+/// `172.16.0.0/12`, `192.168.0.0/16`, `198.18.0.0/15`, `224.0.0.0/4`,
+/// `240.0.0.0/4`, `255.255.255.255/32`.
+pub fn is_blocked_ipv4(ip: Ipv4) -> bool {
+  if ip.a == 0 { return true }
+  if ip.a == 10 { return true }
+  if ip.a == 100 && ip.b >= 64 && ip.b <= 127 { return true }
+  if ip.a == 127 { return true }
+  if ip.a == 169 && ip.b == 254 { return true }
+  if ip.a == 172 && ip.b >= 16 && ip.b <= 31 { return true }
+  if ip.a == 192 && ip.b == 168 { return true }
+  if ip.a == 198 && (ip.b == 18 || ip.b == 19) { return true }
+  if ip.a >= 224 && ip.a <= 239 { return true }
+  if ip.a >= 240 { return true }
+  if ip.a == 255 && ip.b == 255 && ip.c == 255 && ip.d == 255 { return true }
+  false
+}
+
+/// Strip surrounding IPv6 brackets `[...]` if present.
+pub fn strip_ipv6_brackets(host: str) -> str {
+  if std.text.starts_with(host, "[") && std.text.ends_with(host, "]") && host.len() >= 2 {
+    (host)[1..host.len() - 1].clone()
+  } else {
+    host.clone()
+  }
+}
+
+fn parse_hex_group(s: str) -> Option<u16> {
+  if s.len() == 0 || s.len() > 4 {
+    return .None
+  }
+  try {
+    let v = std.num.parse_u64_radix(s, 16)?
+    if v <= 65535 { .Some(v.to_u16()) } else { .None }
+  } catch {
+    _ => .None,
+  }
+}
+
+/// Parse a canonical IPv6 literal (supports `::` compression and embedded IPv4 tail).
+pub fn parse_ipv6(raw: str) -> Option<Ipv6> {
+  let s = (strip_ipv6_brackets(std.text.trim(raw))).lower()
+  if !std.text.contains(s, ":") {
+    return .None
+  }
+  let groups: Vec<u16> = []
+  let halves = std.text.split(s, "::")
+  if halves.len() > 2 {
+    return .None
+  }
+
+  let left: Vec<u16> = []
+  if halves[0].len() > 0 {
+    for part in std.text.split(halves[0], ":") {
+      match parse_hex_group(part) {
+        .Some(g) => left.push(g),
+        .None => return .None,
+      }
+    }
+  }
+
+  let right: Vec<u16> = []
+  if halves.len() == 2 && halves[1].len() > 0 {
+    let rparts = std.text.split(halves[1], ":")
+    let rlen = rparts.len()
+    for i in 0..rlen {
+      let part = rparts[i]
+      if i == rlen - 1 && std.text.contains(part, ".") {
+        match parse_ipv4(part) {
+          .Some(v4) => {
+            let hi = (v4.a.to_u16() * 256) + v4.b.to_u16()
+            let lo = (v4.c.to_u16() * 256) + v4.d.to_u16()
+            right.push(hi)
+            right.push(lo)
+          },
+          .None => return .None,
+        }
+      } else {
+        match parse_hex_group(part) {
+          .Some(g) => right.push(g),
+          .None => return .None,
+        }
+      }
+    }
+  }
+
+  if halves.len() == 2 {
+    if left.len() + right.len() > 8 {
+      return .None
+    }
+    let zeros = 8 - (left.len() + right.len())
+    for g in left { groups.push(g) }
+    for _ in 0..zeros { groups.push(0) }
+    for g in right { groups.push(g) }
+  } else {
+    if left.len() != 8 {
+      return .None
+    }
+    for g in left { groups.push(g) }
+  }
+
+  .Some(Ipv6 {
+    g0: groups[0], g1: groups[1], g2: groups[2], g3: groups[3],
+    g4: groups[4], g5: groups[5], g6: groups[6], g7: groups[7],
+  })
+}
+
+/// Complete IPv6 special-purpose SSRF blocklist using canonical integer parsing:
+/// `::/128`, `::1/128`, `fc00::/7`, `fe80::/10`, `ff00::/8`, `64:ff9b::/96` (NAT64),
+/// `2002::/16` (6to4), `2001::/32` (Teredo), plus unwrapping `::ffff:a.b.c.d`.
+pub fn is_blocked_ipv6(ip: Ipv6) -> bool {
+  let all_zero_hi = ip.g0 == 0 && ip.g1 == 0 && ip.g2 == 0 && ip.g3 == 0 && ip.g4 == 0
+  // ::/128 and ::1/128
+  if all_zero_hi && ip.g5 == 0 && ip.g6 == 0 && (ip.g7 == 0 || ip.g7 == 1) {
+    return true
+  }
+  // ::ffff:a.b.c.d (IPv4-mapped IPv6)
+  if all_zero_hi && ip.g5 == 0xffff {
+    let v4 = Ipv4 {
+      a: (ip.g6 / 256).to_u8(),
+      b: (ip.g6 % 256).to_u8(),
+      c: (ip.g7 / 256).to_u8(),
+      d: (ip.g7 % 256).to_u8(),
+    }
+    return is_blocked_ipv4(v4)
+  }
+  // fc00::/7 (Unique Local Address)
+  if (ip.g0 & 0xfe00) == 0xfc00 { return true }
+  // fe80::/10 (Link-Local)
+  if (ip.g0 & 0xffc0) == 0xfe80 { return true }
+  // ff00::/8 (Multicast)
+  if (ip.g0 & 0xff00) == 0xff00 { return true }
+  // 64:ff9b::/96 (NAT64)
+  if ip.g0 == 0x0064 && ip.g1 == 0xff9b && ip.g2 == 0 && ip.g3 == 0 && ip.g4 == 0 && ip.g5 == 0 {
+    return true
+  }
+  // 2002::/16 (6to4)
+  if ip.g0 == 0x2002 { return true }
+  // 2001::/32 (Teredo)
+  if ip.g0 == 0x2001 && ip.g1 == 0x0000 { return true }
+  false
+}
+
+/// Check whether a host or resolved IP string is blocked under SSRF rules.
+pub fn is_blocked_host_or_ip(raw_host: str, allow_private: bool) -> bool {
+  if allow_private {
+    return false
+  }
+  let clean = (strip_ipv6_brackets(std.text.trim(raw_host))).lower()
+  if clean == "localhost" || std.text.ends_with(clean, ".localhost") {
+    return true
+  }
+  if is_obfuscated_ip(clean) {
+    return true
+  }
+  match parse_ipv4(clean) {
+    .Some(v4) => return is_blocked_ipv4(v4),
+    .None => {},
+  }
+  match parse_ipv6(clean) {
+    .Some(v6) => return is_blocked_ipv6(v6),
+    .None => {},
+  }
+  false
+}
+
+/// Redact userinfo and query strings for safe logging (mitigates upstream Blood `#12952`).
+pub fn redact_url(raw: str) -> str {
+  let s = std.text.trim(raw)
+  let without_query = try {
+    let i = std.text.find(s, "?")?
+    let out = ""
+    out.push((s)[0..i])
+    out.push("?[redacted]")
+    out
+  } catch {
+    _ => s,
+  }
+  try {
+    let se = std.text.find(without_query, "://")?
+    let prefix = (without_query)[0..se + 3]
+    let rest = (without_query)[se + 3..without_query.len()]
+    let slash = std.text.find(rest, "/") ?? rest.len()
+    let authority = (rest)[0..slash]
+    let tail = (rest)[slash..rest.len()]
+    try {
+      let at = std.text.find(authority, "@")?
+      let out = ""
+      out.push(prefix)
+      out.push("[redacted]@")
+      out.push((authority)[at + 1..authority.len()])
+      out.push(tail)
+      out
+    } catch {
+      _ => without_query,
+    }
+  } catch {
+    _ => without_query,
+  }
+}
+
+/// Validate a URL's scheme (`http`/`https` only), reject userinfo & obfuscated IPs,
+/// and enforce the complete IPv4/IPv6 CIDR blocklist.
+pub fn validate_url(raw: str, allow_private: bool) -> ValidatedUrl fails { GuardError } {
+  let trimmed = std.text.trim(raw)
+  let redacted = redact_url(trimmed)
+  let scheme = if std.text.starts_with(trimmed, "https://") {
+    "https"
+  } else if std.text.starts_with(trimmed, "http://") {
+    "http"
+  } else {
+    fail .InvalidScheme(redacted)
+  }
+
+  let rest_start: u64 = if scheme == "https" { 8 } else { 7 }
+  let rest = (trimmed)[rest_start..trimmed.len()]
+  if rest.len() == 0 {
+    fail .InvalidUrl(redacted)
+  }
+  let no_frag = try {
+    let i = std.text.find(rest, "#")?
+    (rest)[0..i]
+  } catch {
+    _ => rest,
+  }
+  let slash_pos = std.text.find(no_frag, "/") ?? no_frag.len()
+  let authority = (no_frag)[0..slash_pos]
+  let path_and_query = if slash_pos < no_frag.len() {
+    (no_frag)[slash_pos..no_frag.len()]
+  } else {
+    "/"
+  }
+  if std.text.contains(authority, "@") {
+    fail .UserinfoRejected(redacted)
+  }
+
+  let host = ""
+  let port: u16 = if scheme == "https" { 443 } else { 80 }
+  if std.text.starts_with(authority, "[") {
+    let close_b = try {
+      std.text.find(authority, "]")?
+    } catch {
+      _ => fail .InvalidUrl(redacted.clone()),
+    }
+    host = (authority)[0..close_b + 1].clone()
+    if close_b + 1 < authority.len() {
+      let after = (authority)[close_b + 1..authority.len()]
+      if !std.text.starts_with(after, ":") {
+        fail .InvalidUrl(redacted.clone())
+      }
+      let pval = std.num.parse_u64((after)[1..after.len()]) ?? 0
+      if pval == 0 || pval > 65535 {
+        fail .InvalidUrl(redacted.clone())
+      }
+      port = pval.to_u16()
+    }
+  } else {
+    try {
+      let ci = std.text.find(authority, ":")?
+      host = (authority)[0..ci].clone()
+      let pval = std.num.parse_u64((authority)[ci + 1..authority.len()]) ?? 0
+      if pval == 0 || pval > 65535 {
+        fail .InvalidUrl(redacted.clone())
+      }
+      port = pval.to_u16()
+    } catch {
+      _ => { host = authority.clone() },
+    }
+  }
+
+  if host.len() == 0 {
+    fail .InvalidUrl(redacted)
+  }
+  if is_obfuscated_ip(host) {
+    fail .AmbiguousIpRejected(redacted)
+  }
+  if is_blocked_host_or_ip(host, allow_private) {
+    fail .SsrfBlocked(redacted)
+  }
+
+  let path = path_and_query.clone()
+  let query = ""
+  try {
+    let qi = std.text.find(path_and_query, "?")?
+    path = (path_and_query)[0..qi].clone()
+    query = (path_and_query)[qi + 1..path_and_query.len()].clone()
+  } catch {
+    _ => {},
+  }
+
+  let origin = "${scheme}://${host}"
+  let default_port: u16 = if scheme == "https" { 443 } else { 80 }
+  if port != default_port {
+    origin.push(":$port")
+  }
+  ValidatedUrl { scheme, host, port, path, query, origin, redacted }
+}
+
+/// Pre-connect resolved-IP validation helper.
+/// NOTE: True IP-pinning against DNS rebinding requires `std.sys.Net.connect` to dial
+/// this exact raw IP while preserving the original `Host` header (and SNI for TLS).
+/// See `COMPILE_CHECKLIST.md` before trusting this as a full TOCTOU defense.
+pub fn validate_pinned_ip(resolved_ip: str, allow_private: bool) -> str fails { GuardError } {
+  if is_blocked_host_or_ip(resolved_ip, allow_private) {
+    fail .SsrfBlocked(resolved_ip.clone())
+  }
+  resolved_ip.clone()
+}

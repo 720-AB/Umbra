@@ -1,0 +1,527 @@
+namespace umbra.markdown
+
+const MAX_MD_BYTES: u64 = 524288
+const CHARS_PER_TOKEN: u64 = 4
+
+/// Result of token-budgeted pagination over extracted text or Markdown.
+@derive(std.Json, Eq, Show)
+pub struct BudgetSlice {
+  pub content: str,
+  pub truncated: bool,
+  pub next_offset: u64,
+  pub approx_tokens: u64,
+}
+
+/// Categorized link entry (safe schemes only).
+@derive(std.Json, Eq, Show)
+pub struct LinkEntry {
+  pub url: str,
+  pub text: str,
+  pub kind: str,
+}
+
+/// Heading outline entry.
+@derive(std.Json, Eq, Show)
+pub struct HeadingEntry {
+  pub level: u8,
+  pub text: str,
+}
+
+/// Approximate token-budgeted slicer that truncates cleanly at paragraph/line boundaries.
+pub fn apply_token_budget(full: str, max_tokens: u64, offset: u64) -> BudgetSlice {
+  let total = full.len()
+  if offset >= total {
+    return BudgetSlice { content: "", truncated: false, next_offset: total, approx_tokens: 0 }
+  }
+  let rest = (full)[offset..total].clone()
+  if max_tokens == 0 {
+    let tok = (rest.len() + CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN
+    return BudgetSlice {
+      content: rest,
+      truncated: false,
+      next_offset: total,
+      approx_tokens: tok,
+    }
+  }
+  let char_budget = max_tokens * CHARS_PER_TOKEN
+  if rest.len() <= char_budget {
+    let tok = (rest.len() + CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN
+    return BudgetSlice {
+      content: rest,
+      truncated: false,
+      next_offset: total,
+      approx_tokens: tok,
+    }
+  }
+  let window = (rest)[0..char_budget]
+  let cut = try {
+    let pi = std.text.rfind(window, "\n\n")?
+    if pi > 0 { pi } else { char_budget }
+  } catch {
+    _ => try {
+      let li = std.text.rfind(window, "\n")?
+      if li > 0 { li } else { char_budget }
+    } catch {
+      _ => char_budget,
+    },
+  }
+  let chunk = std.text.trim((rest)[0..cut])
+  let approx_tok = (chunk.len() + CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN
+  let next_off = offset + cut
+  while next_off < total && ((full).byte(next_off) == 10 || (full).byte(next_off) == 13) {
+    next_off += 1
+  }
+  BudgetSlice {
+    content: chunk,
+    truncated: next_off < total,
+    next_offset: next_off,
+    approx_tokens: approx_tok,
+  }
+}
+
+/// RFC 3986 link resolver allowing only `http`, `https`, and `mailto`.
+pub fn resolve_safe_url(raw_href: str, base_url: str) -> Option<str> {
+  let href = std.text.trim(raw_href)
+  if href.len() == 0 { return .None }
+  let lower = umbra.html_parser.ascii_lower(href)
+  if std.text.starts_with(lower, "javascript:")
+    || std.text.starts_with(lower, "data:")
+    || std.text.starts_with(lower, "vbscript:")
+  {
+    return .None
+  }
+  if std.text.starts_with(lower, "http://")
+    || std.text.starts_with(lower, "https://")
+    || std.text.starts_with(lower, "mailto:")
+  {
+    return .Some(href)
+  }
+  if base_url.len() == 0 { return .None }
+  if std.text.starts_with(href, "//") {
+    let scheme = if std.text.starts_with(umbra.html_parser.ascii_lower(base_url), "https:") {
+      "https:"
+    } else {
+      "http:"
+    }
+    let out = ""
+    out.push(scheme)
+    out.push(href)
+    return .Some(out)
+  }
+  if std.text.starts_with(href, "/") {
+    try {
+      let se = std.text.find(base_url, "://")?
+      let rest = (base_url)[se + 3..base_url.len()]
+      let slash = std.text.find(rest, "/") ?? rest.len()
+      let out = ""
+      out.push((base_url)[0..se + 3 + slash])
+      out.push(href)
+      return .Some(out)
+    } catch {
+      _ => return .None,
+    }
+  }
+  let base_dir = try {
+    let li = std.text.rfind(base_url, "/")?
+    (base_url)[0..li + 1]
+  } catch {
+    _ => base_url,
+  }
+  let out = ""
+  out.push(base_dir)
+  out.push(href)
+  .Some(out)
+}
+
+pub fn dynamic_fence(code: str) -> str {
+  let max_run: u64 = 0
+  let cur_run: u64 = 0
+  for i in 0..code.len() {
+    if (code).byte(i) == 96 {
+      cur_run += 1
+      if cur_run > max_run { max_run = cur_run }
+    } else {
+      cur_run = 0
+    }
+  }
+  let fence_len: u64 = if max_run + 1 > 3 { max_run + 1 } else { 3 }
+  let fence = ""
+  for _ in 0..fence_len { fence.push("`") }
+  fence
+}
+
+fn is_boilerplate_node(doc: umbra.html_parser.ArenaDoc, idx: u32) -> bool {
+  let tag = umbra.html_parser.get_tag(doc, idx)
+  if tag == "nav" || tag == "footer" || tag == "aside" || tag == "head" || tag == "header" || tag == "svg" || tag == "noscript" || tag == "script" || tag == "style" {
+    return true
+  }
+  match umbra.html_parser.get_attr(doc, idx, "hidden") {
+    .Some(_) => return true,
+    .None => {},
+  }
+  let aria_hidden = umbra.html_parser.ascii_lower(umbra.html_parser.get_attr(doc, idx, "aria-hidden") ?? "")
+  if aria_hidden == "true" { return true }
+  let style_attr = umbra.html_parser.ascii_lower(umbra.html_parser.get_attr(doc, idx, "style") ?? "")
+  if std.text.contains(style_attr, "display:none") || std.text.contains(style_attr, "display: none") || std.text.contains(style_attr, "visibility:hidden") {
+    return true
+  }
+  let marker = ""
+  marker.push(umbra.html_parser.ascii_lower(umbra.html_parser.get_attr(doc, idx, "class") ?? ""))
+  marker.push(" ")
+  marker.push(umbra.html_parser.ascii_lower(umbra.html_parser.get_attr(doc, idx, "id") ?? ""))
+  std.text.contains(marker, "cookie")
+    || std.text.contains(marker, "sidebar")
+    || std.text.contains(marker, "breadcrumb")
+    || std.text.contains(marker, "newsletter")
+    || std.text.contains(marker, "advert")
+    || std.text.contains(marker, "banner")
+}
+
+pub fn strip_boilerplate(mut doc: umbra.html_parser.ArenaDoc) -> u32 {
+  let focus_root: u32 = doc.root
+  let found_focus = false
+  for i in 0..doc.nodes.len() {
+    let idx = i.to_u32()
+    match doc.nodes[i].kind {
+      .Element => {
+        if is_boilerplate_node(doc, idx) {
+          doc.nodes[i].dropped = true
+        } else if !found_focus {
+          let tag = umbra.html_parser.get_tag(doc, idx)
+          if tag == "main" || tag == "article" {
+            focus_root = idx
+            found_focus = true
+          }
+        }
+      },
+      _ => {},
+    }
+  }
+  focus_root
+}
+
+pub fn normalize_and_cap(raw: str) -> str {
+  let out = ""
+  let blank_run: u64 = 0
+  for line in std.text.split(raw, "\n") {
+    let trimmed = std.text.trim(line)
+    if trimmed.len() == 0 {
+      blank_run += 1
+      if blank_run == 1 && out.len() > 0 { out.push("\n") }
+    } else {
+      blank_run = 0
+      out.push(trimmed)
+      out.push("\n")
+    }
+    if out.len() >= MAX_MD_BYTES {
+      return (out)[0..MAX_MD_BYTES].clone()
+    }
+  }
+  std.text.trim(out)
+}
+
+pub fn collect_inline_text(doc: umbra.html_parser.ArenaDoc, idx: u32, mut out: str) {
+  let node = doc.nodes[idx.to_u64()]
+  if node.dropped || umbra.sanitize.is_hidden_element(doc, idx) { return }
+  match node.kind {
+    .Text => out.push(umbra.html_parser.get_text(doc, idx)),
+    .Element | .Document => {
+      let cur = node.first_child
+      while cur != umbra.html_parser.NONE_IDX {
+        collect_inline_text(doc, cur, mut out)
+        cur = doc.nodes[cur.to_u64()].next_sibling
+      }
+    },
+  }
+}
+
+fn render_table(doc: umbra.html_parser.ArenaDoc, table_idx: u32, mut out: str) {
+  let rows: Vec<Vec<str>> = []
+  let max_cols: u64 = 0
+  let cur_sec = doc.nodes[table_idx.to_u64()].first_child
+  while cur_sec != umbra.html_parser.NONE_IDX {
+    let sec_tag = umbra.html_parser.get_tag(doc, cur_sec)
+    if sec_tag == "thead" || sec_tag == "tbody" || sec_tag == "tfoot" {
+      let tr = doc.nodes[cur_sec.to_u64()].first_child
+      while tr != umbra.html_parser.NONE_IDX {
+        if umbra.html_parser.get_tag(doc, tr) == "tr" {
+          let cells: Vec<str> = []
+          let c = doc.nodes[tr.to_u64()].first_child
+          while c != umbra.html_parser.NONE_IDX {
+            let ct = umbra.html_parser.get_tag(doc, c)
+            if ct == "td" || ct == "th" {
+              let cell_txt = ""
+              collect_inline_text(doc, c, mut cell_txt)
+              cells.push(std.text.replace(std.text.trim(cell_txt), "|", "\\|"))
+            }
+            c = doc.nodes[c.to_u64()].next_sibling
+          }
+          if cells.len() > max_cols { max_cols = cells.len() }
+          if cells.len() > 0 { rows.push(move cells) }
+        }
+        tr = doc.nodes[tr.to_u64()].next_sibling
+      }
+    } else if sec_tag == "tr" {
+      let cells: Vec<str> = []
+      let c = doc.nodes[cur_sec.to_u64()].first_child
+      while c != umbra.html_parser.NONE_IDX {
+        let ct = umbra.html_parser.get_tag(doc, c)
+        if ct == "td" || ct == "th" {
+          let cell_txt = ""
+          collect_inline_text(doc, c, mut cell_txt)
+          cells.push(std.text.replace(std.text.trim(cell_txt), "|", "\\|"))
+        }
+        c = doc.nodes[c.to_u64()].next_sibling
+      }
+      if cells.len() > max_cols { max_cols = cells.len() }
+      if cells.len() > 0 { rows.push(move cells) }
+    }
+    cur_sec = doc.nodes[cur_sec.to_u64()].next_sibling
+  }
+  if rows.len() == 0 { return }
+  if max_cols <= 1 {
+    out.push("\n\n")
+    for row in rows {
+      if row.len() > 0 { out.push(row[0]); out.push("\n\n") }
+    }
+    return
+  }
+  out.push("\n\n")
+  let r_idx: u64 = 0
+  for row in rows {
+    out.push("|")
+    for ci in 0..max_cols {
+      let val = if ci < row.len() { row[ci] } else { "" }
+      out.push(" $val |")
+    }
+    out.push("\n")
+    if r_idx == 0 {
+      out.push("|")
+      for _ in 0..max_cols { out.push(" --- |") }
+      out.push("\n")
+    }
+    r_idx += 1
+  }
+  out.push("\n")
+}
+
+fn render_node(
+  doc: umbra.html_parser.ArenaDoc,
+  idx: u32,
+  base_url: str,
+  list_depth: u64,
+  ordered: bool,
+  mut ol_index: u64,
+  mut out: str,
+) {
+  if out.len() >= MAX_MD_BYTES { return }
+  let node = doc.nodes[idx.to_u64()]
+  if node.dropped || umbra.sanitize.is_hidden_element(doc, idx) { return }
+  match node.kind {
+    .Text => {
+      let txt = std.text.trim(umbra.html_parser.get_text(doc, idx))
+      if txt.len() > 0 { out.push(txt); out.push(" ") }
+    },
+    .Document => {
+      let cur = node.first_child
+      while cur != umbra.html_parser.NONE_IDX {
+        render_node(doc, cur, base_url, list_depth, false, mut ol_index, mut out)
+        cur = doc.nodes[cur.to_u64()].next_sibling
+      }
+    },
+    .Element => {
+      let tag = umbra.html_parser.get_tag(doc, idx)
+      if tag == "h1" {
+        out.push("\n\n# "); render_children(doc, idx, base_url, list_depth, false, mut out); out.push("\n\n")
+      } else if tag == "h2" {
+        out.push("\n\n## "); render_children(doc, idx, base_url, list_depth, false, mut out); out.push("\n\n")
+      } else if tag == "h3" {
+        out.push("\n\n### "); render_children(doc, idx, base_url, list_depth, false, mut out); out.push("\n\n")
+      } else if tag == "h4" || tag == "h5" || tag == "h6" {
+        out.push("\n\n#### "); render_children(doc, idx, base_url, list_depth, false, mut out); out.push("\n\n")
+      } else if tag == "p" || tag == "section" || tag == "article" || tag == "main" {
+        out.push("\n\n"); render_children(doc, idx, base_url, list_depth, false, mut out); out.push("\n\n")
+      } else if tag == "br" {
+        out.push("\n")
+      } else if tag == "hr" {
+        out.push("\n\n---\n\n")
+      } else if tag == "blockquote" {
+        let inner = ""
+        render_children(doc, idx, base_url, list_depth, false, mut inner)
+        out.push("\n\n")
+        for line in std.text.split(std.text.trim(inner), "\n") {
+          out.push("> "); out.push(line); out.push("\n")
+        }
+        out.push("\n")
+      } else if tag == "ul" {
+        out.push("\n")
+        let cur = node.first_child
+        while cur != umbra.html_parser.NONE_IDX {
+          let dummy: u64 = 1
+          render_node(doc, cur, base_url, list_depth + 1, false, mut dummy, mut out)
+          cur = doc.nodes[cur.to_u64()].next_sibling
+        }
+        out.push("\n")
+      } else if tag == "ol" {
+        out.push("\n")
+        let counter: u64 = 1
+        let cur = node.first_child
+        while cur != umbra.html_parser.NONE_IDX {
+          render_node(doc, cur, base_url, list_depth + 1, true, mut counter, mut out)
+          cur = doc.nodes[cur.to_u64()].next_sibling
+        }
+        out.push("\n")
+      } else if tag == "li" {
+        out.push("\n")
+        if list_depth > 1 {
+          for _ in 0..(list_depth - 1) { out.push("  ") }
+        }
+        if ordered { out.push("$ol_index. "); ol_index += 1 } else { out.push("- ") }
+        render_children(doc, idx, base_url, list_depth, false, mut out)
+      } else if tag == "pre" {
+        let code = ""
+        collect_inline_text(doc, idx, mut code)
+        let fence = dynamic_fence(code)
+        out.push("\n\n$fence\n"); out.push(code); out.push("\n$fence\n\n")
+      } else if tag == "code" {
+        out.push("`"); render_children(doc, idx, base_url, list_depth, false, mut out); out.push("`")
+      } else if tag == "strong" || tag == "b" {
+        out.push("**"); render_children(doc, idx, base_url, list_depth, false, mut out); out.push("**")
+      } else if tag == "em" || tag == "i" {
+        out.push("*"); render_children(doc, idx, base_url, list_depth, false, mut out); out.push("*")
+      } else if tag == "table" {
+        render_table(doc, idx, mut out)
+      } else if tag == "a" {
+        let label = ""
+        collect_inline_text(doc, idx, mut label)
+        let raw_href = umbra.html_parser.get_attr(doc, idx, "href") ?? ""
+        let trimmed_label = std.text.trim(label)
+        match resolve_safe_url(raw_href, base_url) {
+          .Some(safe) => {
+            let shown = if trimmed_label.len() > 0 { trimmed_label } else { safe }
+            out.push("[$shown]($safe) ")
+          },
+          .None => {
+            if trimmed_label.len() > 0 { out.push(trimmed_label); out.push(" ") }
+          },
+        }
+      } else if tag == "img" {
+        let alt = std.text.trim(umbra.html_parser.get_attr(doc, idx, "alt") ?? "")
+        if alt.len() > 0 { out.push("[image: $alt] ") }
+      } else {
+        render_children(doc, idx, base_url, list_depth, false, mut out)
+      }
+    },
+  }
+}
+
+fn render_children(doc: umbra.html_parser.ArenaDoc, idx: u32, base_url: str, list_depth: u64, ordered: bool, mut out: str) {
+  let cur = doc.nodes[idx.to_u64()].first_child
+  while cur != umbra.html_parser.NONE_IDX {
+    let dummy: u64 = 1
+    render_node(doc, cur, base_url, list_depth, ordered, mut dummy, mut out)
+    cur = doc.nodes[cur.to_u64()].next_sibling
+  }
+}
+
+pub fn to_markdown(mut doc: umbra.html_parser.ArenaDoc, page_url: str) -> str {
+  let base = if doc.meta.base_url.len() > 0 { doc.meta.base_url } else { page_url }
+  let focus_root = strip_boilerplate(mut doc)
+  let out = ""
+  if doc.meta.title.len() > 0 { out.push("# ${doc.meta.title}\n\n") }
+  let dummy: u64 = 1
+  render_node(doc, focus_root, base, 0, false, mut dummy, mut out)
+  normalize_and_cap(out)
+}
+
+/// Extract hierarchical heading outline (`h1`..`h6`).
+pub fn extract_outline(doc: umbra.html_parser.ArenaDoc) -> Vec<HeadingEntry> {
+  let items: Vec<HeadingEntry> = []
+  for i in 0..doc.nodes.len() {
+    let idx = i.to_u32()
+    if doc.nodes[i].dropped { continue }
+    match doc.nodes[i].kind {
+      .Element => {
+        let tag = umbra.html_parser.get_tag(doc, idx)
+        let lvl: u8 = if tag == "h1" { 1 } else if tag == "h2" { 2 } else if tag == "h3" { 3 } else if tag == "h4" { 4 } else if tag == "h5" { 5 } else if tag == "h6" { 6 } else { 0 }
+        if lvl > 0 {
+          let txt = ""
+          collect_inline_text(doc, idx, mut txt)
+          let clean = std.text.trim(txt)
+          if clean.len() > 0 { items.push(HeadingEntry { level: lvl, text: clean }) }
+        }
+      },
+      _ => {},
+    }
+  }
+  items
+}
+
+pub fn format_outline(entries: Vec<HeadingEntry>) -> str {
+  let out = ""
+  for h in entries {
+    for _ in 1..h.level.to_u64() { out.push("  ") }
+    out.push("- [H${h.level}] ${h.text}\n")
+  }
+  std.text.trim(out)
+}
+
+fn origin_of(url: str) -> str {
+  try {
+    let se = std.text.find(url, "://")?
+    let rest = (url)[se + 3..url.len()]
+    let slash = std.text.find(rest, "/") ?? rest.len()
+    ((url)[0..se + 3 + slash]).lower()
+  } catch {
+    _ => "",
+  }
+}
+
+/// Extract safe links categorized as `internal`, `external`, or `mailto`.
+pub fn extract_links_categorized(doc: umbra.html_parser.ArenaDoc, page_url: str) -> Vec<LinkEntry> {
+  let base = if doc.meta.base_url.len() > 0 { doc.meta.base_url } else { page_url }
+  let page_origin = origin_of(page_url)
+  let links: Vec<LinkEntry> = []
+  for i in 0..doc.nodes.len() {
+    let idx = i.to_u32()
+    if doc.nodes[i].dropped { continue }
+    match doc.nodes[i].kind {
+      .Element => {
+        if umbra.html_parser.get_tag(doc, idx) == "a" {
+          let raw_href = umbra.html_parser.get_attr(doc, idx, "href") ?? ""
+          match resolve_safe_url(raw_href, base) {
+            .Some(safe) => {
+              let label = ""
+              collect_inline_text(doc, idx, mut label)
+              let kind = if std.text.starts_with(umbra.html_parser.ascii_lower(safe), "mailto:") {
+                "mailto"
+              } else if origin_of(safe) == page_origin {
+                "internal"
+              } else {
+                "external"
+              }
+              links.push(LinkEntry { url: safe, text: std.text.trim(label), kind })
+            },
+            .None => {},
+          }
+        }
+      },
+      _ => {},
+    }
+  }
+  links
+}
+
+/// Case-insensitive substring search over extracted Markdown lines.
+pub fn search_lines(md: str, query: str) -> Vec<str> {
+  let q = umbra.html_parser.ascii_lower(std.text.trim(query))
+  let hits: Vec<str> = []
+  if q.len() == 0 { return hits }
+  for line in std.text.split(md, "\n") {
+    let low = umbra.html_parser.ascii_lower(line)
+    if std.text.contains(low, q) {
+      hits.push(std.text.trim(line))
+    }
+  }
+  hits
+}

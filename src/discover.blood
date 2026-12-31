@@ -1,0 +1,171 @@
+namespace umbra.discover
+
+const MAX_SITEMAP_URLS: u64 = 500
+
+/// Parsed link entry from `/llms.txt` or `/llms-full.txt`.
+@derive(std.Json, Eq, Show)
+pub struct LlmsLink {
+  pub title: str,
+  pub url: str,
+  pub description: str,
+}
+
+/// Aggregated agent-native site discovery report.
+@derive(std.Json, Eq, Show)
+pub struct DiscoveryReport {
+  pub origin: str,
+  pub has_llms_txt: bool,
+  pub llms_txt_url: str,
+  pub llms_links: Vec<LlmsLink>,
+  pub has_llms_full_txt: bool,
+  pub llms_full_txt_url: str,
+  pub has_sitemap_xml: bool,
+  pub sitemap_url: str,
+  pub sitemap_urls: Vec<str>,
+}
+
+/// Extract `scheme://host[:port]` origin from a validated URL string.
+pub fn origin_of(url: str) -> str {
+  try {
+    let se = std.text.find(url, "://")?
+    let rest = (url)[se + 3..url.len()]
+    let slash = std.text.find(rest, "/") ?? rest.len()
+    (url)[0..se + 3 + slash].clone()
+  } catch {
+    _ => url.clone(),
+  }
+}
+
+/// Parse Markdown link entries (`- [Title](https://...): description`) from `/llms.txt`.
+/// Uses linear string scanning with zero regex.
+pub fn parse_llms_txt(body: str) -> Vec<LlmsLink> {
+  let links: Vec<LlmsLink> = []
+  for raw_line in std.text.split(body, "\n") {
+    let line = std.text.trim(raw_line)
+    if line.len() == 0 { continue }
+    let open_b = try {
+      std.text.find(line, "[")?
+    } catch {
+      _ => continue,
+    }
+    let close_b = try {
+      std.text.find(line, "](")?
+    } catch {
+      _ => continue,
+    }
+    if close_b <= open_b { continue }
+    let after_open = (line)[close_b + 2..line.len()]
+    let close_p = try {
+      std.text.find(after_open, ")")?
+    } catch {
+      _ => continue,
+    }
+    let title = std.text.trim((line)[open_b + 1..close_b])
+    let raw_url = std.text.trim((after_open)[0..close_p])
+    if raw_url.len() == 0 { continue }
+    let lower = umbra.html_parser.ascii_lower(raw_url)
+    if !std.text.starts_with(lower, "http://") && !std.text.starts_with(lower, "https://") {
+      continue
+    }
+    let tail = std.text.trim((after_open)[close_p + 1..after_open.len()])
+    let desc = if std.text.starts_with(tail, ":") {
+      std.text.trim((tail)[1..tail.len()])
+    } else {
+      tail
+    }
+    links.push(LlmsLink { title, url: raw_url, description: desc })
+  }
+  links
+}
+
+/// Extract `<loc>...</loc>` URLs from XML sitemaps with a hard cap.
+pub fn parse_sitemap_xml(body: str, max_urls: u64) -> Vec<str> {
+  let urls: Vec<str> = []
+  let cap = if max_urls == 0 { MAX_SITEMAP_URLS } else { max_urls }
+  let cursor: u64 = 0
+  let n = body.len()
+  while cursor < n && urls.len() < cap {
+    let rest = (body)[cursor..n]
+    let start_tag = try {
+      std.text.find(rest, "<loc>")?
+    } catch {
+      _ => break,
+    }
+    let inner_start = cursor + start_tag + 5
+    if inner_start >= n { break }
+    let inner_rest = (body)[inner_start..n]
+    let end_tag = try {
+      std.text.find(inner_rest, "</loc>")?
+    } catch {
+      _ => break,
+    }
+    let loc = std.text.trim((body)[inner_start..inner_start + end_tag])
+    if loc.len() > 0 {
+      let lower = umbra.html_parser.ascii_lower(loc)
+      if std.text.starts_with(lower, "http://") || std.text.starts_with(lower, "https://") {
+        urls.push(loc)
+      }
+    }
+    cursor = inner_start + end_tag + 6
+  }
+  urls
+}
+
+/// Probe `/llms.txt`, `/llms-full.txt`, and `/sitemap.xml` through SSRF-guarded HTTP fetch.
+pub fn discover(
+  raw_url: str,
+  user_agent: str,
+  allow_private: bool,
+) -> DiscoveryReport needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+  let origin = origin_of(raw_url)
+  let llms_url = "${origin}/llms.txt"
+  let llms_full_url = "${origin}/llms-full.txt"
+  let sitemap_url = "${origin}/sitemap.xml"
+
+  let has_llms = false
+  let llms_links: Vec<LlmsLink> = []
+  let has_llms_full = false
+  let has_sitemap = false
+  let sitemap_urls: Vec<str> = []
+
+  try {
+    let r1 = umbra.http_client.fetch_with_redirects("GET", llms_url, "", "", "", user_agent, allow_private)?
+    if r1.status >= 200 && r1.status < 300 {
+      has_llms = true
+      llms_links = parse_llms_txt(umbra.sanitize.strip_invisible_chars(r1.body))
+    }
+  } catch {
+    _ => {},
+  }
+
+  try {
+    let r2 = umbra.http_client.fetch_with_redirects("GET", llms_full_url, "", "", "", user_agent, allow_private)?
+    if r2.status >= 200 && r2.status < 300 {
+      has_llms_full = true
+    }
+  } catch {
+    _ => {},
+  }
+
+  try {
+    let r3 = umbra.http_client.fetch_with_redirects("GET", sitemap_url, "", "", "", user_agent, allow_private)?
+    if r3.status >= 200 && r3.status < 300 {
+      has_sitemap = true
+      sitemap_urls = parse_sitemap_xml(r3.body, MAX_SITEMAP_URLS)
+    }
+  } catch {
+    _ => {},
+  }
+
+  DiscoveryReport {
+    origin,
+    has_llms_txt: has_llms,
+    llms_txt_url: llms_url,
+    llms_links,
+    has_llms_full_txt: has_llms_full,
+    llms_full_txt_url: llms_full_url,
+    has_sitemap_xml: has_sitemap,
+    sitemap_url,
+    sitemap_urls,
+  }
+}

@@ -1,0 +1,10 @@
+Package {
+  name: "umbra"
+  version: "0.4.0"
+  toolchain: "0.0.28"
+  entry: "umbra.main"
+  caps: [.Fs, .Net, .Stdio, .Clock, .Env, .Random, .Scheduler]
+  deps: []
+  test_deps: []
+  grants: []
+}

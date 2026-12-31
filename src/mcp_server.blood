@@ -1,0 +1,208 @@
+namespace umbra.mcp_server
+
+/// Incoming stdio JSON-RPC 2.0 MCP request envelope.
+@derive(std.Json, Eq, Show)
+pub struct McpRequest {
+  pub jsonrpc: str,
+  pub id: u64 = 0,
+  pub method: str,
+  pub tool_name: str = "",
+  pub url: str = "",
+  pub ref_id: str = "",
+  pub query: str = "",
+  pub form_index: u64 = 0,
+  pub field_name: str = "",
+  pub field_value: str = "",
+  pub diff_only: bool = false,
+  pub max_tokens: u64 = 0,
+  pub offset: u64 = 0,
+}
+
+/// Outgoing stdio JSON-RPC 2.0 MCP response envelope.
+@derive(std.Json, Eq, Show)
+pub struct McpResponse {
+  pub jsonrpc: str,
+  pub id: u64,
+  pub ok: bool,
+  pub result: str,
+  pub error: str,
+}
+
+/// Canonical list of all 10 native MCP tools exposed by `umbra mcp`.
+pub fn tools_list_json() -> str {
+  let out = "{\"tools\":["
+  out.push("{\"name\":\"navigate\",\"description\":\"Fetch an HTTP/HTML page into the isolated session\"},")
+  out.push("{\"name\":\"snapshot_refs\",\"description\":\"Return @e1,@e2 interactive element refs (supports diff_only)\"},")
+  out.push("{\"name\":\"click_ref\",\"description\":\"Follow a link ref or submit a button ref and return diff snapshot\"},")
+  out.push("{\"name\":\"fill_and_submit\",\"description\":\"Fill a form field and submit the HTML form (GET or POST)\"},")
+  out.push("{\"name\":\"extract_markdown\",\"description\":\"Extract boilerplate-stripped Markdown with max_tokens and offset pagination\"},")
+  out.push("{\"name\":\"get_outline\",\"description\":\"Return the H1-H6 heading hierarchy\"},")
+  out.push("{\"name\":\"search_page\",\"description\":\"Search extracted Markdown lines case-insensitively\"},")
+  out.push("{\"name\":\"back\",\"description\":\"Navigate back one step in session history\"},")
+  out.push("{\"name\":\"list_links\",\"description\":\"List safe links categorized as internal, external, or mailto\"},")
+  out.push("{\"name\":\"session_reset\",\"description\":\"Clear cookies, history, refs, and cached DOM\"}")
+  out.push("]}")
+  out
+}
+
+fn mcp_ok(id: u64, result: str) -> McpResponse {
+  McpResponse { jsonrpc: "2.0", id, ok: true, result: result.clone(), error: "" }
+}
+
+fn mcp_err(id: u64, message: str) -> McpResponse {
+  McpResponse { jsonrpc: "2.0", id, ok: false, result: "", error: message.clone() }
+}
+
+/// Dispatch one MCP JSON-RPC 2.0 request against the active `SessionState`.
+pub fn dispatch(
+  mut session: umbra.session.SessionState,
+  req: McpRequest,
+) -> McpResponse needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+  if req.jsonrpc != "2.0" {
+    return mcp_err(req.id, "expected jsonrpc 2.0")
+  }
+  if req.method == "initialize" {
+    return mcp_ok(req.id, "{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"umbra\",\"version\":\"0.4.0\"}}")
+  }
+  if req.method == "tools/list" {
+    return mcp_ok(req.id, tools_list_json())
+  }
+  if req.method != "tools/call" {
+    return mcp_err(req.id, "unknown MCP method: ${req.method}")
+  }
+
+  match req.tool_name {
+    "navigate" => {
+      let rec = umbra.session.navigate(mut session, req.url)
+      if !rec.ok {
+        return mcp_err(req.id, "${rec.error_code}: ${rec.error_message}")
+      }
+      mcp_ok(req.id, std.json.encode(rec))
+    },
+    "snapshot_refs" => {
+      if req.diff_only {
+        let diff = try {
+          umbra.refs.diff_refs(session.prev_refs, session.current_refs)?
+        } catch {
+          _ => return mcp_err(req.id, "rng init failed"),
+        }
+        mcp_ok(req.id, umbra.refs.format_diff(diff))
+      } else {
+        mcp_ok(req.id, umbra.refs.format_refs(session.current_refs))
+      }
+    },
+    "click_ref" => {
+      let rec = umbra.session.click_ref(mut session, req.ref_id)
+      if !rec.ok {
+        return mcp_err(req.id, "${rec.error_code}: ${rec.error_message}")
+      }
+      let diff = try {
+        umbra.refs.diff_refs(session.prev_refs, session.current_refs)?
+      } catch {
+        _ => return mcp_err(req.id, "rng init failed"),
+      }
+      let out = "Navigated: ${rec.url}\n\n"
+      out.push(umbra.refs.format_diff(diff))
+      mcp_ok(req.id, out)
+    },
+    "fill_and_submit" => {
+      let overrides: std.SecureMap<str, str> = try {
+        std.SecureMap.new()?
+      } catch {
+        _ => return mcp_err(req.id, "rng init failed"),
+      }
+      if req.field_name.len() > 0 {
+        overrides.insert(req.field_name.clone(), req.field_value.clone())
+      }
+      let rec = umbra.session.fill_and_submit(mut session, req.form_index, overrides)
+      if !rec.ok {
+        return mcp_err(req.id, "${rec.error_code}: ${rec.error_message}")
+      }
+      let diff = try {
+        umbra.refs.diff_refs(session.prev_refs, session.current_refs)?
+      } catch {
+        _ => return mcp_err(req.id, "rng init failed"),
+      }
+      let out = "Submitted -> ${rec.url}\n\n"
+      out.push(umbra.refs.format_diff(diff))
+      mcp_ok(req.id, out)
+    },
+    "extract_markdown" => {
+      let slice = umbra.markdown.apply_token_budget(session.current_markdown, req.max_tokens, req.offset)
+      mcp_ok(req.id, std.json.encode(slice))
+    },
+    "get_outline" => {
+      match session.current_doc {
+        .Some(doc) => mcp_ok(req.id, umbra.markdown.format_outline(umbra.markdown.extract_outline(doc))),
+        .None => mcp_err(req.id, "no active document"),
+      }
+    },
+    "search_page" => {
+      let hits = umbra.markdown.search_lines(session.current_markdown, req.query)
+      mcp_ok(req.id, std.text.join(hits, "\n"))
+    },
+    "back" => {
+      let rec = umbra.session.back(mut session)
+      if !rec.ok {
+        return mcp_err(req.id, "${rec.error_code}: ${rec.error_message}")
+      }
+      mcp_ok(req.id, std.json.encode(rec))
+    },
+    "list_links" => {
+      match session.current_doc {
+        .Some(doc) => {
+          let links = umbra.markdown.extract_links_categorized(doc, session.current_url)
+          mcp_ok(req.id, std.json.encode(links))
+        },
+        .None => mcp_err(req.id, "no active document"),
+      }
+    },
+    "session_reset" => {
+      try {
+        umbra.session.reset_session(mut session)?
+      } catch {
+        _ => return mcp_err(req.id, "rng init failed"),
+      }
+      mcp_ok(req.id, "{\"reset\":true}")
+    },
+    _ => mcp_err(req.id, "unknown tool: ${req.tool_name}"),
+  }
+}
+
+/// Run the stdio line-delimited JSON-RPC 2.0 MCP server loop.
+pub fn serve_stdio(
+  user_agent: str,
+  allow_private: bool,
+  ignore_robots: bool,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+  let session = umbra.session.new_session("mcp-stdio", user_agent, allow_private, ignore_robots)?
+  let reader = std.io.StdinLineReader.new(.{})
+  while true {
+    let line = match (try {
+      reader.next_line()?
+    } catch {
+      std.io.TooLong { .. } => {
+        std.sys.Stdio.write_out("${std.json.encode(mcp_err(0, "input line too long"))}\n")?
+        continue
+      },
+      std.Malformed { .. } => {
+        std.sys.Stdio.write_out("${std.json.encode(mcp_err(0, "malformed utf-8 input"))}\n")?
+        continue
+      },
+      err => fail err,
+    }) {
+      .Some(l) => std.text.trim(l),
+      .None => break,
+    }
+    if line.len() == 0 {
+      continue
+    }
+    let resp = try {
+      let req = std.json.decode<McpRequest>(line)?
+      dispatch(mut session, req)
+    } catch {
+      _ => mcp_err(0, "invalid JSON-RPC 2.0 request"),
+    }
+    std.sys.Stdio.write_out("${std.json.encode(resp)}\n")?
+  }
+}

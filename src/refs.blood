@@ -1,0 +1,188 @@
+namespace umbra.refs
+
+/// Stable session-scoped interactive element reference (`@e1`, `@e2`, ...).
+@derive(std.Json, Eq, Show)
+pub struct ActionRef {
+  pub ref_id: str,
+  pub node_idx: u32,
+  pub tag: str,
+  pub role: str,
+  pub label: str,
+  pub href: str,
+  pub name: str,
+  pub value: str,
+  pub form_index: u64,
+}
+
+/// Compact diff emitted after clicks, form submits, or navigations.
+@derive(std.Json, Eq, Show)
+pub struct RefDiff {
+  pub added: Vec<ActionRef>,
+  pub removed: Vec<str>,
+  pub changed: Vec<ActionRef>,
+}
+
+/// Stable fingerprint used to detect added/removed/changed refs across snapshots.
+pub fn ref_signature(r: ActionRef) -> str {
+  "${r.tag}|${r.role}|${r.label}|${r.href}|${r.name}|${r.value}"
+}
+
+/// Walk the flat `u32` arena DOM and assign `@e1`, `@e2`, ... to interactive elements.
+pub fn extract_refs(doc: umbra.html_parser.ArenaDoc, page_url: str) -> Vec<ActionRef> {
+  let base = if doc.meta.base_url.len() > 0 { doc.meta.base_url } else { page_url }
+  let refs: Vec<ActionRef> = []
+  let next_num: u64 = 1
+  let current_form: u64 = 0
+
+  for i in 0..doc.nodes.len() {
+    let idx = i.to_u32()
+    let node = doc.nodes[i]
+    if node.dropped { continue }
+    if umbra.sanitize.is_hidden_element(doc, idx) { continue }
+    match node.kind {
+      .Element => {
+        let tag = umbra.html_parser.get_tag(doc, idx)
+        if tag == "form" {
+          current_form += 1
+        } else if tag == "a" {
+          let raw_href = umbra.html_parser.get_attr(doc, idx, "href") ?? ""
+          match umbra.markdown.resolve_safe_url(raw_href, base) {
+            .Some(safe) => {
+              let txt = ""
+              umbra.markdown.collect_inline_text(doc, idx, mut txt)
+              let label = umbra.sanitize.strip_invisible_chars(std.text.trim(txt))
+              if label.len() == 0 {
+                label = std.text.trim(umbra.html_parser.get_attr(doc, idx, "aria-label") ?? safe)
+              }
+              refs.push(ActionRef {
+                ref_id: "@e$next_num",
+                node_idx: idx,
+                tag: "a",
+                role: "link",
+                label,
+                href: safe,
+                name: "",
+                value: "",
+                form_index: 0,
+              })
+              next_num += 1
+            },
+            .None => {},
+          }
+        } else if tag == "button" {
+          let txt = ""
+          umbra.markdown.collect_inline_text(doc, idx, mut txt)
+          let label = umbra.sanitize.strip_invisible_chars(std.text.trim(txt))
+          if label.len() == 0 {
+            label = std.text.trim(umbra.html_parser.get_attr(doc, idx, "aria-label") ?? "button")
+          }
+          let name = umbra.html_parser.get_attr(doc, idx, "name") ?? ""
+          let val = umbra.html_parser.get_attr(doc, idx, "value") ?? ""
+          refs.push(ActionRef {
+            ref_id: "@e$next_num",
+            node_idx: idx,
+            tag: "button",
+            role: "button",
+            label,
+            href: "",
+            name,
+            value: val,
+            form_index: if current_form > 0 { current_form - 1 } else { 0 },
+          })
+          next_num += 1
+        } else if tag == "input" || tag == "textarea" || tag == "select" {
+          let kind = umbra.html_parser.ascii_lower(umbra.html_parser.get_attr(doc, idx, "type") ?? tag)
+          if kind == "hidden" { continue }
+          let role = if kind == "submit" || kind == "button" {
+            "button"
+          } else if tag == "select" {
+            "select"
+          } else {
+            "textbox"
+          }
+          let name = umbra.html_parser.get_attr(doc, idx, "name") ?? ""
+          let val = umbra.html_parser.get_attr(doc, idx, "value") ?? ""
+          let label = umbra.html_parser.get_attr(doc, idx, "placeholder")
+            ?? (umbra.html_parser.get_attr(doc, idx, "aria-label") ?? name)
+          refs.push(ActionRef {
+            ref_id: "@e$next_num",
+            node_idx: idx,
+            tag,
+            role,
+            label,
+            href: "",
+            name,
+            value: val,
+            form_index: if current_form > 0 { current_form - 1 } else { 0 },
+          })
+          next_num += 1
+        }
+      },
+      _ => {},
+    }
+  }
+  refs
+}
+
+/// Format action refs into a token-efficient text snapshot (`@e1 [link] "Docs" -> https://...`).
+pub fn format_refs(refs: Vec<ActionRef>) -> str {
+  let out = ""
+  for r in refs {
+    out.push("${r.ref_id} [${r.role}] \"${r.label}\"")
+    if r.href.len() > 0 { out.push(" -> ${r.href}") }
+    if r.name.len() > 0 { out.push(" (name=${r.name})") }
+    if r.value.len() > 0 { out.push(" [val=\"${r.value}\"]") }
+    out.push("\n")
+  }
+  std.text.trim(out)
+}
+
+/// Compute a diff-only snapshot comparing `prev` and `curr` by element signature.
+pub fn diff_refs(prev: Vec<ActionRef>, curr: Vec<ActionRef>) -> RefDiff needs { std.sys.Random } fails { std.sys.IoError } {
+  let prev_by_sig: std.SecureMap<str, ActionRef> = std.SecureMap.new()?
+  let curr_by_sig: std.SecureMap<str, ActionRef> = std.SecureMap.new()?
+  let added: Vec<ActionRef> = []
+  let removed: Vec<str> = []
+  let changed: Vec<ActionRef> = []
+
+  for r in prev { prev_by_sig.insert(ref_signature(r), r.clone()) }
+  for r in curr {
+    let sig = ref_signature(r)
+    curr_by_sig.insert(sig.clone(), r.clone())
+    match prev_by_sig.get_view(sig) {
+      .Some(old_r) => {
+        if old_r.ref_id != r.ref_id {
+          changed.push(r.clone())
+        }
+      },
+      .None => added.push(r.clone()),
+    }
+  }
+  for r in prev {
+    if !curr_by_sig.contains_str(ref_signature(r)) {
+      removed.push("${r.ref_id} [${r.role}] \"${r.label}\"")
+    }
+  }
+  RefDiff { added, removed, changed }
+}
+
+/// Format a `RefDiff` cleanly for LLM consumption after an interaction.
+pub fn format_diff(diff: RefDiff) -> str {
+  let out = ""
+  for r in diff.added {
+    out.push("+ ${r.ref_id} [${r.role}] \"${r.label}\"")
+    if r.href.len() > 0 { out.push(" -> ${r.href}") }
+    out.push("\n")
+  }
+  for rem in diff.removed {
+    out.push("- $rem\n")
+  }
+  for c in diff.changed {
+    out.push("~ ${c.ref_id} [${c.role}] \"${c.label}\"\n")
+  }
+  if out.len() == 0 {
+    "(no interactive ref changes)"
+  } else {
+    std.text.trim(out)
+  }
+}

@@ -1,0 +1,465 @@
+namespace umbra.http_client
+
+const CONNECT_TIMEOUT_MS: u64 = 5000
+const TTFB_TIMEOUT_MS: u64 = 10000
+const TOTAL_TIMEOUT_MS: u64 = 20000
+const MAX_REDIRECTS: u64 = 5
+const MAX_COMPRESSED_BYTES: u64 = 2097152
+const MAX_DECOMPRESSED_BYTES: u64 = 8388608
+const MAX_ROBOTS_BYTES: u64 = 262144
+const ROBOTS_TTL_MS: u64 = 600000
+
+@derive(Eq, Show)
+pub enum FetchErrorCode {
+  SsrfBlocked,
+  InvalidScheme,
+  RedirectLimit,
+  RedirectLoop,
+  Timeout,
+  ContentTypeDenied,
+  BodyTooLarge,
+  RobotsDisallowed,
+  NetworkError,
+  HttpStatusError,
+}
+
+@derive(Eq, Show)
+pub struct FetchFailure {
+  pub code: FetchErrorCode,
+  pub message: str,
+}
+
+pub struct HttpResponse {
+  pub url: str,
+  pub origin: str,
+  pub status: u16,
+  pub content_type: str,
+  pub location: str,
+  pub etag: str,
+  pub last_modified: str,
+  pub set_cookies: Vec<str>,
+  pub body: str,
+  pub headers: std.SecureMap<str, str>,
+}
+
+@derive(Eq, Show)
+pub struct RobotsEntry {
+  pub body: str,
+  pub fetched_at_ms: u64,
+}
+
+/// Normalize a Content-Type header to its lowercase media type without parameters.
+pub fn base_content_type(raw_ct: str) -> str {
+  let base = try {
+    let i = std.text.find(raw_ct, ";")?
+    (raw_ct)[0..i]
+  } catch {
+    _ => raw_ct,
+  }
+  (std.text.trim(base)).lower()
+}
+
+/// Return true if the server returned Markdown directly via `Accept: text/markdown` negotiation.
+pub fn is_markdown_content_type(raw_ct: str) -> bool {
+  let clean = base_content_type(raw_ct)
+  clean == "text/markdown" || clean == "text/x-markdown"
+}
+
+pub fn is_allowed_content_type(raw_ct: str) -> bool {
+  let clean = base_content_type(raw_ct)
+  clean == "text/html"
+    || clean == "application/xhtml+xml"
+    || clean == "text/markdown"
+    || clean == "text/x-markdown"
+    || clean == "text/plain"
+    || clean == "application/xml"
+    || clean == "text/xml"
+}
+
+pub fn check_body_size(compressed_bytes: u64, decompressed_bytes: u64) fails { FetchFailure } {
+  if compressed_bytes > MAX_COMPRESSED_BYTES || decompressed_bytes > MAX_DECOMPRESSED_BYTES {
+    fail FetchFailure {
+      code: .BodyTooLarge,
+      message: "body exceeded cap (compressed=$compressed_bytes, decompressed=$decompressed_bytes)",
+    }
+  }
+}
+
+pub fn should_strip_credentials(from_origin: str, to_origin: str) -> bool {
+  (from_origin).lower() != (to_origin).lower()
+}
+
+pub fn build_request(
+  method: str,
+  target: umbra.net_guard.ValidatedUrl,
+  cookie_header: str,
+  auth_header: str,
+  body: str,
+  user_agent: str,
+) -> str {
+  build_request_conditional(method, target, cookie_header, auth_header, "", "", body, user_agent)
+}
+
+pub fn build_request_conditional(
+  method: str,
+  target: umbra.net_guard.ValidatedUrl,
+  cookie_header: str,
+  auth_header: str,
+  if_none_match: str,
+  if_modified_since: str,
+  body: str,
+  user_agent: str,
+) -> str {
+  let req = "$method ${target.path}"
+  if target.query.len() > 0 {
+    req.push("?${target.query}")
+  }
+  req.push(" HTTP/1.1\r\n")
+  req.push("Host: ${target.host}\r\n")
+  req.push("User-Agent: $user_agent\r\n")
+  req.push("Accept: text/markdown,text/html;q=0.9,application/xhtml+xml;q=0.8,text/plain;q=0.5\r\n")
+  req.push("Connection: close\r\n")
+  if cookie_header.len() > 0 {
+    req.push("Cookie: $cookie_header\r\n")
+  }
+  if auth_header.len() > 0 {
+    req.push("Authorization: $auth_header\r\n")
+  }
+  if if_none_match.len() > 0 {
+    req.push("If-None-Match: $if_none_match\r\n")
+  }
+  if if_modified_since.len() > 0 {
+    req.push("If-Modified-Since: $if_modified_since\r\n")
+  }
+  if method == "POST" {
+    req.push("Content-Type: application/x-www-form-urlencoded\r\n")
+    req.push("Content-Length: ${body.len()}\r\n")
+    req.push("\r\n")
+    req.push(body)
+  } else {
+    req.push("\r\n")
+  }
+  req
+}
+
+pub fn parse_http_response(url: str, origin: str, raw: str) -> HttpResponse needs { std.sys.Random } fails { std.sys.IoError } {
+  let split_pos = std.text.find(raw, "\r\n\r\n") ?? 0
+  let header_block = if split_pos > 0 { (raw)[0..split_pos].clone() } else { "" }
+  let body = if split_pos > 0 && split_pos + 4 <= raw.len() {
+    (raw)[split_pos + 4..raw.len()].clone()
+  } else {
+    raw.clone()
+  }
+
+  let headers: std.SecureMap<str, str> = std.SecureMap.new()?
+  let set_cookies: Vec<str> = []
+  let status: u16 = 200
+  let content_type = ""
+  let location = ""
+  let etag = ""
+  let last_modified = ""
+  let idx: u64 = 0
+
+  for line in std.text.split(header_block, "\r\n") {
+    if idx == 0 {
+      let parts = std.text.split(line, " ")
+      if parts.len() >= 2 {
+        status = (std.num.parse_u64(parts[1]) ?? 200).to_u16()
+      }
+    } else {
+      try {
+        let ci = std.text.find(line, ":")?
+        let name = (std.text.trim((line)[0..ci])).lower()
+        let val = std.text.trim((line)[ci + 1..line.len()])
+        headers.insert(name.clone(), val.clone())
+        if name == "content-type" {
+          content_type = val
+        } else if name == "location" {
+          location = val
+        } else if name == "etag" {
+          etag = val
+        } else if name == "last-modified" {
+          last_modified = val
+        } else if name == "set-cookie" {
+          set_cookies.push(val)
+        }
+      } catch {
+        _ => {},
+      }
+    }
+    idx += 1
+  }
+
+  HttpResponse { url: url.clone(), origin: origin.clone(), status, content_type, location, etag, last_modified, set_cookies, body, headers }
+}
+
+pub fn is_path_allowed_by_robots(robots_body: str, path: str) -> bool {
+  let applies = false
+  for raw_line in std.text.split(robots_body, "\n") {
+    let line = std.text.trim(raw_line)
+    if line.len() == 0 || std.text.starts_with(line, "#") {
+      continue
+    }
+    let lower = (line).lower()
+    if std.text.starts_with(lower, "user-agent:") {
+      let agent = std.text.trim((lower)[11..lower.len()])
+      applies = agent == "*" || std.text.contains(agent, "umbra")
+    } else if applies && std.text.starts_with(lower, "disallow:") {
+      let rule = std.text.trim((line)[9..line.len()])
+      if rule.len() > 0 && std.text.starts_with(path, rule) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+pub fn check_robots_cache(
+  mut cache: std.SecureMap<str, RobotsEntry>,
+  origin: str,
+  path: str,
+  now_ms: u64,
+  ignore_robots: bool,
+) fails { FetchFailure } {
+  if ignore_robots {
+    return
+  }
+  match cache.get_view(origin) {
+    .Some(entry) => {
+      if now_ms >= entry.fetched_at_ms && (now_ms - entry.fetched_at_ms) <= ROBOTS_TTL_MS {
+        if entry.body.len() <= MAX_ROBOTS_BYTES && !is_path_allowed_by_robots(entry.body, path) {
+          fail FetchFailure {
+            code: .RobotsDisallowed,
+            message: "disallowed by robots.txt for $origin$path",
+          }
+        }
+      }
+    },
+    .None => {},
+  }
+}
+
+pub fn map_guard_error(err: umbra.net_guard.GuardError) -> FetchFailure {
+  match err {
+    .InvalidScheme(u) => FetchFailure { code: .InvalidScheme, message: "invalid scheme: $u" },
+    .InvalidUrl(u) => FetchFailure { code: .NetworkError, message: "invalid url: $u" },
+    .SsrfBlocked(u) => FetchFailure { code: .SsrfBlocked, message: "ssrf blocked: $u" },
+    .UserinfoRejected(u) => FetchFailure { code: .SsrfBlocked, message: "userinfo rejected: $u" },
+    .AmbiguousIpRejected(u) => FetchFailure { code: .SsrfBlocked, message: "ambiguous IP rejected: $u" },
+  }
+}
+
+pub fn fetch_once_conditional(
+  method: str,
+  raw_url: str,
+  cookie_header: str,
+  auth_header: str,
+  if_none_match: str,
+  if_modified_since: str,
+  post_body: str,
+  user_agent: str,
+  allow_private: bool,
+) -> HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { FetchFailure } {
+  let target = try {
+    umbra.net_guard.validate_url(raw_url, allow_private)?
+  } catch {
+    gerr => fail map_guard_error(gerr),
+  }
+
+  if target.scheme == "https" {
+    fail FetchFailure {
+      code: .NetworkError,
+      message: "direct TLS disabled (unaudited std.crypto/pkg/tls); proxy ${target.redacted}",
+    }
+  }
+
+  let resolved_ips = try {
+    std.sys.Dns.resolve(umbra.net_guard.strip_ipv6_brackets(target.host))?
+  } catch {
+    derr => fail FetchFailure { code: .NetworkError, message: "dns resolve failed: ${target.redacted} ($derr)" },
+  }
+  if resolved_ips.len() == 0 {
+    fail FetchFailure { code: .NetworkError, message: "dns returned no addresses: ${target.redacted}" }
+  }
+  // Validate every resolved address to block mixed-record SSRF, then pin the dial to the first IP.
+  for candidate in resolved_ips {
+    try {
+      let _ = umbra.net_guard.validate_pinned_ip(candidate, allow_private)?
+    } catch {
+      gerr => fail map_guard_error(gerr),
+    }
+  }
+  let resolved_ip = resolved_ips[0]
+
+  let addr = try {
+    std.sys.SocketAddr.parse_ip(resolved_ip, target.port)?
+  } catch {
+    _ => fail FetchFailure { code: .NetworkError, message: "address parse failed: ${target.redacted}" },
+  }
+
+  // Enforce connect deadline via std.sys.Net.connect timeout parameter.
+  // TODO: enforce TTFB/read/total deadlines once Blood exposes with_timeout or per-op socket timeouts.
+  let connect_timeout = std.os.Timespec {
+    sec: (CONNECT_TIMEOUT_MS / 1000).to_i64(),
+    nsec: ((CONNECT_TIMEOUT_MS % 1000) * 1_000_000).to_i64(),
+  }
+  let sock = try {
+    std.sys.Net.connect(addr, .Some(connect_timeout))?
+  } catch {
+    _ => fail FetchFailure { code: .NetworkError, message: "connect failed: ${target.redacted}" },
+  }
+  defer std.sys.Net.close_quiet(move sock)
+
+  let req = build_request_conditional(
+    method,
+    target,
+    cookie_header,
+    auth_header,
+    if_none_match,
+    if_modified_since,
+    post_body,
+    user_agent,
+  )
+  try {
+    std.sys.Net.send(sock, req)?
+  } catch {
+    _ => fail FetchFailure { code: .NetworkError, message: "send failed: ${target.redacted}" },
+  }
+
+  let buf = std.bytes.Bytes.with_capacity(MAX_COMPRESSED_BYTES)
+  let total_read: u64 = 0
+  while total_read <= MAX_COMPRESSED_BYTES {
+    let remaining = (MAX_COMPRESSED_BYTES + 1) - total_read
+    let read_n = try {
+      std.sys.Net.recv_upto(sock, mut buf, remaining)?
+    } catch {
+      _ => fail FetchFailure { code: .NetworkError, message: "read failed: ${target.redacted}" },
+    }
+    if read_n == 0 {
+      break
+    }
+    total_read += read_n
+  }
+  check_body_size(total_read, buf.len())?
+  let resp = try {
+    parse_http_response(raw_url, target.origin, buf.into_str_lossy())?
+  } catch {
+    _ => fail FetchFailure { code: .NetworkError, message: "response header map init failed: ${target.redacted}" },
+  }
+
+  if resp.status == 304 {
+    return resp
+  }
+
+  if resp.status >= 200 && resp.status < 300 && resp.content_type.len() > 0 {
+    if !is_allowed_content_type(resp.content_type) {
+      fail FetchFailure {
+        code: .ContentTypeDenied,
+        message: "denied content-type: ${resp.content_type}",
+      }
+    }
+  }
+  resp
+}
+
+pub fn fetch_once(
+  method: str,
+  raw_url: str,
+  cookie_header: str,
+  auth_header: str,
+  post_body: str,
+  user_agent: str,
+  allow_private: bool,
+) -> HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { FetchFailure } {
+  fetch_once_conditional(method, raw_url, cookie_header, auth_header, "", "", post_body, user_agent, allow_private)?
+}
+
+pub fn fetch_with_redirects_conditional(
+  initial_method: str,
+  initial_url: str,
+  initial_cookie: str,
+  initial_auth: str,
+  if_none_match: str,
+  if_modified_since: str,
+  initial_body: str,
+  user_agent: str,
+  allow_private: bool,
+) -> HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { FetchFailure } {
+  let visited: std.SecureMap<str, bool> = try {
+    std.SecureMap.new()?
+  } catch {
+    _ => fail FetchFailure { code: .NetworkError, message: "redirect tracker init failed" },
+  }
+  let method = initial_method.clone()
+  let current = initial_url.clone()
+  let cookie = initial_cookie.clone()
+  let auth = initial_auth.clone()
+  let body = initial_body.clone()
+  let prev_origin = ""
+  let hops: u64 = 0
+
+  while true {
+    if visited.contains_str(current) {
+      fail FetchFailure {
+        code: .RedirectLoop,
+        message: "redirect loop detected at ${umbra.net_guard.redact_url(current)}",
+      }
+    }
+    visited.insert(current.clone(), true)
+
+    let target = try {
+      umbra.net_guard.validate_url(current, allow_private)?
+    } catch {
+      gerr => fail map_guard_error(gerr),
+    }
+    if prev_origin.len() > 0 && should_strip_credentials(prev_origin, target.origin) {
+      cookie = ""
+      auth = ""
+    }
+    prev_origin = target.origin
+
+    let resp = fetch_once_conditional(
+      method,
+      current,
+      cookie,
+      auth,
+      if_none_match,
+      if_modified_since,
+      body,
+      user_agent,
+      allow_private,
+    )?
+    if resp.status == 304 {
+      return resp
+    }
+    if resp.status >= 300 && resp.status < 400 && resp.location.len() > 0 {
+      if hops >= MAX_REDIRECTS {
+        fail FetchFailure {
+          code: .RedirectLimit,
+          message: "exceeded max redirects ($MAX_REDIRECTS)",
+        }
+      }
+      if resp.status == 302 || resp.status == 303 {
+        method = "GET"
+        body = ""
+      }
+      current = resp.location
+      hops += 1
+    } else {
+      return resp
+    }
+  }
+  fail FetchFailure { code: .NetworkError, message: "unreachable redirect exit" }
+}
+
+pub fn fetch_with_redirects(
+  initial_method: str,
+  initial_url: str,
+  initial_cookie: str,
+  initial_auth: str,
+  initial_body: str,
+  user_agent: str,
+  allow_private: bool,
+) -> HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { FetchFailure } {
+  fetch_with_redirects_conditional(initial_method, initial_url, initial_cookie, initial_auth, "", "", initial_body, user_agent, allow_private)?
+}

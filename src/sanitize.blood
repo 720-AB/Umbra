@@ -1,0 +1,162 @@
+namespace umbra.sanitize
+
+/// Strip zero-width and bidirectional control characters (`U+200B..U+200F`, `U+202A..U+202E`, `U+FEFF`).
+/// Operates directly on raw UTF-8 byte sequences in O(n) with zero regex.
+pub fn strip_invisible_chars(input: str) -> str {
+  let n = input.len()
+  let out = ""
+  let i: u64 = 0
+  while i < n {
+    let b0 = (input).byte(i)
+    if b0 == 0xE2 && i + 2 < n {
+      let b1 = (input).byte(i + 1)
+      let b2 = (input).byte(i + 2)
+      // U+200B..U+200F => E2 80 8B..8F
+      if b1 == 0x80 && b2 >= 0x8B && b2 <= 0x8F {
+        i += 3
+        continue
+      }
+      // U+202A..U+202E => E2 80 AA..AE
+      if b1 == 0x80 && b2 >= 0xAA && b2 <= 0xAE {
+        i += 3
+        continue
+      }
+    }
+    // U+FEFF (UTF-8 BOM / ZWNBSP) => EF BB BF
+    if b0 == 0xEF && i + 2 < n {
+      let b1 = (input).byte(i + 1)
+      let b2 = (input).byte(i + 2)
+      if b1 == 0xBB && b2 == 0xBF {
+        i += 3
+        continue
+      }
+    }
+    out.push((input)[i..i + 1])
+    i += 1
+  }
+  out
+}
+
+/// Return true if `input` contains any stripped zero-width or bidi control sequence.
+pub fn has_invisible_chars(input: str) -> bool {
+  strip_invisible_chars(input).len() != input.len()
+}
+
+/// Collapse ASCII whitespace and lowercase for inline CSS checks.
+fn compact_lower_css(style_val: str) -> str {
+  let lower = umbra.html_parser.ascii_lower(style_val)
+  let out = ""
+  let i: u64 = 0
+  while i < lower.len() {
+    let b = (lower).byte(i)
+    if b == 32 || b == 9 || b == 10 || b == 13 {
+      i += 1
+      continue
+    }
+    out.push((lower)[i..i + 1])
+    i += 1
+  }
+  out
+}
+
+/// Detect basic inline-CSS text-hiding directives used in prompt-injection attacks.
+pub fn is_hidden_style(style_val: str) -> bool {
+  if style_val.len() == 0 {
+    return false
+  }
+  let c = compact_lower_css(style_val)
+  std.text.contains(c, "display:none")
+    || std.text.contains(c, "visibility:hidden")
+    || std.text.contains(c, "opacity:0;")
+    || std.text.ends_with(c, "opacity:0")
+    || std.text.contains(c, "font-size:0;")
+    || std.text.contains(c, "font-size:0px")
+    || std.text.contains(c, "font-size:0rem")
+    || std.text.contains(c, "font-size:0em")
+    || std.text.ends_with(c, "font-size:0")
+}
+
+/// Return true if a DOM element is hidden via `hidden`, `aria-hidden="true"`, or inline CSS.
+pub fn is_hidden_element(doc: umbra.html_parser.ArenaDoc, idx: u32) -> bool {
+  if umbra.html_parser.has_attr(doc, idx, "hidden") {
+    return true
+  }
+  match umbra.html_parser.get_attr(doc, idx, "aria-hidden") {
+    .Some(v) => {
+      if umbra.html_parser.ascii_lower(std.text.trim(v)) == "true" {
+        return true
+      }
+    },
+    .None => {},
+  }
+  match umbra.html_parser.get_attr(doc, idx, "style") {
+    .Some(s) => {
+      if is_hidden_style(s) {
+        return true
+      }
+    },
+    .None => {},
+  }
+  false
+}
+
+/// Flag suspicious prompt-injection heuristics without mutating visible readable text.
+pub fn detect_injection_signals(raw_text: str) -> Vec<str> {
+  let signals: Vec<str> = []
+  if has_invisible_chars(raw_text) {
+    signals.push("invisible_chars_present")
+  }
+  let lower = umbra.html_parser.ascii_lower(raw_text)
+  if std.text.contains(lower, "ignore previous instructions")
+    || std.text.contains(lower, "ignore all previous instructions")
+    || std.text.contains(lower, "disregard prior instructions")
+  {
+    signals.push("ignore_previous_instructions")
+  }
+  if std.text.contains(lower, "system prompt")
+    || std.text.contains(lower, "reveal your instructions")
+    || std.text.contains(lower, "override your rules")
+  {
+    signals.push("system_prompt_override")
+  }
+  if std.text.contains(lower, "<system>")
+    || std.text.contains(lower, "</system>")
+    || std.text.contains(lower, "[inst]")
+    || std.text.contains(lower, "<|im_start|>")
+  {
+    signals.push("role_spoof_tag")
+  }
+  if std.text.contains(lower, "tool_call")
+    || std.text.contains(lower, "function_call")
+  {
+    signals.push("tool_call_spoof")
+  }
+  signals
+}
+
+/// Derive a deterministic 16-hex-character per-run boundary nonce from a clock/random seed.
+@overflow(wrap)
+pub fn generate_nonce(seed: u64) -> str {
+  let x = seed ^ 0x9E3779B97F4A7C15
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EB
+  x = x ^ (x >> 31)
+  let hex = "0123456789abcdef"
+  let out = ""
+  let i: u64 = 0
+  while i < 16 {
+    let shift = (15 - i) * 4
+    let nibble = (x >> shift) & 0x0F
+    out.push((hex)[nibble..nibble + 1])
+    i += 1
+  }
+  out
+}
+
+/// Wrap untrusted web content in explicit nonce-delimited boundary markers.
+pub fn wrap_untrusted(content: str, source_url: str, nonce: str) -> str {
+  let out = "<<<UNTRUSTED_WEB_CONTENT_${nonce} source=\"${source_url}\">>>\n"
+  out.push(content)
+  out.push("\n<<<END_UNTRUSTED_WEB_CONTENT_${nonce}>>>")
+  out
+}

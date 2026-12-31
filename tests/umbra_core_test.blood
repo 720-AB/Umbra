@@ -1,0 +1,94 @@
+namespace umbra.tests.core
+
+test "arena DOM decodes entities, strips scripts, and parses tables and fences" {
+  provide { std.sys.Random.Fixed } {
+    let html = "<html><head><title>A &amp; B</title><script>bad()</script></head>"
+    html.push("<body><h1>Title</h1><table><tr><th>K</th><th>V</th></tr><tr><td>X</td><td>1</td></tr></table>")
+    html.push("<p><a href=\"/next\">Next</a></p></body></html>")
+    let doc = umbra.html_parser.parse_html(html)?
+    assert doc.meta.title == "A & B"
+    let md = umbra.markdown.to_markdown(mut doc, "http://example.com/")
+    assert !std.text.contains(md, "bad()")
+    assert std.text.contains(md, "| K | V |")
+    assert std.text.contains(md, "[Next](http://example.com/next)")
+    assert umbra.markdown.dynamic_fence("```code```") == "````"
+  }
+}
+
+test "action refs extract @e1/@e2 and compute diff-only snapshots" {
+  provide { std.sys.Random.Fixed } {
+    let d1 = umbra.html_parser.parse_html("<a href=\"http://example.com/a\">Alpha</a><button>Go</button>")?
+    let d2 = umbra.html_parser.parse_html("<a href=\"http://example.com/a\">Alpha</a><a href=\"http://example.com/b\">Beta</a>")?
+    let r1 = umbra.refs.extract_refs(d1, "http://example.com")
+    let r2 = umbra.refs.extract_refs(d2, "http://example.com")
+    assert r1.len() == 2
+    assert r1[0].ref_id == "@e1"
+    let diff = umbra.refs.diff_refs(r1, r2)?
+    assert diff.added.len() == 1
+    assert diff.removed.len() == 1
+  }
+}
+
+test "token budget pagination truncates cleanly with next_offset" (seed: u64, mut random: std.Tape) {
+  let text = "Para one line one.\n\nPara two line two.\n\nPara three line three."
+  let s1 = umbra.markdown.apply_token_budget(text, 6, 0)
+  assert s1.truncated
+  assert s1.next_offset > 0
+  let s2 = umbra.markdown.apply_token_budget(text, 100, s1.next_offset)
+  assert !s2.truncated
+  let _ = random.pick(10)
+}
+
+test "RFC 6265 cookie jar scopes domain, path, secure, and expiry" {
+  provide { std.sys.Random.Fixed } {
+    let jar = umbra.cookies_forms.new_jar()?
+    umbra.cookies_forms.store_set_cookie(mut jar, "sid=abc; Domain=example.com; Path=/app; Secure; Max-Age=60", "sub.example.com", "/app/login", 1000)
+    assert umbra.cookies_forms.cookie_header_for(jar, "https", "sub.example.com", "/app/home", 2000) == "sid=abc"
+    assert umbra.cookies_forms.cookie_header_for(jar, "http", "sub.example.com", "/app/home", 2000) == ""
+    assert umbra.cookies_forms.cookie_header_for(jar, "https", "evil.org", "/app/home", 2000) == ""
+    assert umbra.cookies_forms.cookie_header_for(jar, "https", "sub.example.com", "/app/home", 90000) == ""
+  }
+}
+
+test "form extractor and URL-encoded serializer preserve hidden inputs" {
+  provide { std.sys.Random.Fixed } {
+    let html = "<form action=\"/search\" method=\"post\"><input type=\"hidden\" name=\"csrf\" value=\"tok\"><input type=\"text\" name=\"q\" value=\"\"></form>"
+    let doc = umbra.html_parser.parse_html(html)?
+    let forms = umbra.cookies_forms.extract_forms(doc, "http://example.com/")
+    assert forms.len() == 1
+    assert forms[0].method == "POST"
+    let ov: std.SecureMap<str, str> = std.SecureMap.new()?
+    ov.insert("q", "blood lang")
+    let encoded = umbra.cookies_forms.encode_form_body(forms[0], ov)?
+    assert std.text.contains(encoded, "csrf=tok")
+    assert std.text.contains(encoded, "q=blood+lang")
+  }
+}
+
+test "complete IPv4 SSRF blocklist covers benchmarking, multicast, reserved, and broadcast" {
+  assert umbra.net_guard.is_blocked_host_or_ip("0.0.0.0", false)
+  assert umbra.net_guard.is_blocked_host_or_ip("10.0.0.1", false)
+  assert umbra.net_guard.is_blocked_host_or_ip("100.64.0.1", false)
+  assert umbra.net_guard.is_blocked_host_or_ip("127.0.0.1", false)
+  assert umbra.net_guard.is_blocked_host_or_ip("169.254.169.254", false)
+  assert umbra.net_guard.is_blocked_host_or_ip("172.16.0.1", false)
+  assert umbra.net_guard.is_blocked_host_or_ip("192.168.1.1", false)
+  assert umbra.net_guard.is_blocked_host_or_ip("198.18.0.1", false)
+  assert umbra.net_guard.is_blocked_host_or_ip("224.0.0.1", false)
+  assert umbra.net_guard.is_blocked_host_or_ip("240.0.0.1", false)
+  assert umbra.net_guard.is_blocked_host_or_ip("255.255.255.255", false)
+  assert !umbra.net_guard.is_blocked_host_or_ip("93.184.216.34", false)
+}
+
+test "complete IPv6 SSRF blocklist covers multicast, NAT64, 6to4, Teredo, and v4-mapped" {
+  assert umbra.net_guard.is_blocked_host_or_ip("::", false)
+  assert umbra.net_guard.is_blocked_host_or_ip("::1", false)
+  assert umbra.net_guard.is_blocked_host_or_ip("fc00::1", false)
+  assert umbra.net_guard.is_blocked_host_or_ip("fe80::1", false)
+  assert umbra.net_guard.is_blocked_host_or_ip("ff02::1", false)
+  assert umbra.net_guard.is_blocked_host_or_ip("64:ff9b::1", false)
+  assert umbra.net_guard.is_blocked_host_or_ip("2002::1", false)
+  assert umbra.net_guard.is_blocked_host_or_ip("2001::1", false)
+  assert umbra.net_guard.is_blocked_host_or_ip("::ffff:127.0.0.1", false)
+  assert !umbra.net_guard.is_blocked_host_or_ip("::ffff:93.184.216.34", false)
+}

@@ -1,0 +1,340 @@
+namespace umbra
+
+const VERSION: str = "0.4.0"
+const DEFAULT_UA: str = "Umbra/0.4.0 (zero-JS headless browser for AI agents, pure Blood v0.0.28)"
+
+@derive(cli.Command)
+pub struct CliArgs {
+  @cli.Command(positional: true, help: "Subcommand: fetch | discover | extract | scrape | doctor | schema | mcp | serve", default: "")
+  pub command: str,
+
+  @cli.Command(help: "Output format: markdown | refs | outline | links | structured | json", default: "markdown")
+  pub format: str,
+
+  @cli.Command(help: "Approximate token budget (0 = unlimited)", default: "0")
+  pub max_tokens: u64,
+
+  @cli.Command(help: "Byte offset cursor for pagination", default: "0")
+  pub offset: u64,
+
+  @cli.Command(short: "c", help: "Worker concurrency clamped [1, 64]", default: "8")
+  pub concurrency: u64,
+
+  @cli.Command(short: "p", help: "Loopback CDP port (experimental)", default: "9222")
+  pub port: u16,
+
+  @cli.Command(help: "Cache directory for ETag / Last-Modified / diffing", default: "")
+  pub cache_dir: str,
+
+  @cli.Command(help: "Custom User-Agent header", default: "")
+  pub user_agent: str,
+
+  @cli.Command(help: "Read URLs from stdin (one per line)", default: "false")
+  pub stdin: bool,
+
+  @cli.Command(help: "Emit JSON Lines for scrape output", default: "false")
+  pub jsonl: bool,
+
+  @cli.Command(help: "Suppress stderr diagnostics for clean Unix pipes", default: "false")
+  pub quiet: bool,
+
+  @cli.Command(help: "Wrap untrusted page content with a random per-run nonce boundary", default: "false")
+  pub wrap_untrusted: bool,
+
+  @cli.Command(help: "Allow loopback and private networks", default: "false")
+  pub allow_private_network: bool,
+
+  @cli.Command(help: "Ignore robots.txt rules", default: "false")
+  pub ignore_robots: bool,
+
+  @cli.Command(short: "V", help: "Print version and exit", default: "false")
+  pub version: bool,
+
+  @cli.Command(short: "h", help: "Print usage help and exit", default: "false")
+  pub help: bool,
+
+  @cli.Command(positional: true, help: "URL or urls_file path", default: "")
+  pub target: str,
+}
+
+fn help_text() -> str {
+  let out = "Umbra ${VERSION} — zero-JS, zero-C++ headless web browser for AI agents (pure Blood v0.0.28)\n\n"
+  out.push("commands: fetch | discover | extract | scrape | doctor | schema | mcp | serve\n")
+  out.push("flags:\n")
+  out.push("  --format <markdown|refs|outline|links|structured|json>\n")
+  out.push("  --max-tokens <N>          Approximate token budget (0 = unlimited)\n")
+  out.push("  --offset <N>              Byte offset cursor for pagination\n")
+  out.push("  -c, --concurrency <N>     Worker concurrency clamped [1, 64]\n")
+  out.push("  -p, --port <N>            Loopback CDP port (experimental, default 9222)\n")
+  out.push("  --cache-dir <DIR>         Conditional ETag / Last-Modified / FNV-1a diff cache\n")
+  out.push("  --user-agent <UA>         Override default User-Agent header\n")
+  out.push("  --stdin                   Read URLs from stdin (one per line)\n")
+  out.push("  --jsonl                   Emit JSON Lines for scrape output\n")
+  out.push("  --quiet                   Suppress stderr diagnostics for clean pipes\n")
+  out.push("  --wrap-untrusted          Wrap output in per-run nonce boundary markers\n")
+  out.push("  --allow-private-network   Allow loopback and private IP ranges\n")
+  out.push("  --ignore-robots           Ignore robots.txt rules\n")
+  out.push("  -V, --version             Print version and exit\n")
+  out.push("  -h, --help                Print this help and exit\n")
+  out
+}
+
+fn format_fetch(session: umbra.session.SessionState, args: CliArgs, nonce: str) -> str {
+  let raw_out = match args.format {
+    "refs" => umbra.refs.format_refs(session.current_refs),
+    "outline" => match session.current_doc {
+      .Some(doc) => umbra.markdown.format_outline(umbra.markdown.extract_outline(doc)),
+      .None => "",
+    },
+    "links" => match session.current_doc {
+      .Some(doc) => std.json.encode(umbra.markdown.extract_links_categorized(doc, session.current_url)),
+      .None => "[]",
+    },
+    "structured" => match session.current_doc {
+      .Some(doc) => std.json.encode(umbra.extract.extract_structured(doc, session.current_url)),
+      .None => "{}",
+    },
+    "json" => {
+      let slice = umbra.markdown.apply_token_budget(session.current_markdown, args.max_tokens, args.offset)
+      let body = if args.wrap_untrusted {
+        umbra.sanitize.wrap_untrusted(slice.content, session.current_url, nonce)
+      } else {
+        slice.content
+      }
+      "{\"url\":\"${session.current_url}\",\"title\":${std.json.encode(session.current_title)},\"status\":${session.current_status},\"unchanged\":${session.last_unchanged},\"markdown_negotiated\":${session.last_markdown_negotiated},\"etag\":${std.json.encode(session.last_etag)},\"content_hash\":${std.json.encode(session.last_content_hash)},\"diff_added_lines\":${session.last_diff_added},\"diff_removed_lines\":${session.last_diff_removed},\"prompt_injection_signals\":${std.json.encode(session.last_signals)},\"truncated\":${slice.truncated},\"next_offset\":${slice.next_offset},\"content\":${std.json.encode(body)},\"refs\":${std.json.encode(session.current_refs)}}"
+    },
+    _ => {
+      let slice = umbra.markdown.apply_token_budget(session.current_markdown, args.max_tokens, args.offset)
+      let body = if args.wrap_untrusted {
+        umbra.sanitize.wrap_untrusted(slice.content, session.current_url, nonce)
+      } else {
+        slice.content
+      }
+      if slice.truncated {
+        "${body}\n\n[truncated: true, next_offset: ${slice.next_offset}]"
+      } else {
+        body
+      }
+    },
+  }
+  if args.wrap_untrusted && args.format != "json" && args.format != "markdown" {
+    umbra.sanitize.wrap_untrusted(raw_out, session.current_url, nonce)
+  } else {
+    raw_out
+  }
+}
+
+fn read_urls_from_text(raw: str) -> Vec<str> {
+  let urls: Vec<str> = []
+  for line in std.text.split(raw, "\n") {
+    let trimmed = std.text.trim(line)
+    if trimmed.len() > 0 && !std.text.starts_with(trimmed, "#") {
+      urls.push(trimmed)
+    }
+  }
+  urls
+}
+
+fn doctor_report(cache_dir: str) -> str {
+  let v4_ok = umbra.net_guard.is_blocked_host_or_ip("127.0.0.1", false)
+    && umbra.net_guard.is_blocked_host_or_ip("169.254.169.254", false)
+    && umbra.net_guard.is_blocked_host_or_ip("100.64.0.1", false)
+    && !umbra.net_guard.is_blocked_host_or_ip("93.184.216.34", false)
+  let v6_ok = umbra.net_guard.is_blocked_host_or_ip("::1", false)
+    && umbra.net_guard.is_blocked_host_or_ip("fc00::1", false)
+    && umbra.net_guard.is_blocked_host_or_ip("::ffff:127.0.0.1", false)
+    && !umbra.net_guard.is_blocked_host_or_ip("::ffff:93.184.216.34", false)
+  let cache_status = if cache_dir.len() > 0 { cache_dir } else { "disabled (pass --cache-dir)" }
+  let out = "Umbra ${VERSION} doctor (pure Blood v0.0.28, zero-JS, zero-C++)\n"
+  out.push("capabilities: cli, discover(llms.txt/sitemap), extract(json-ld/og/twitter/tables), sanitize, cache(etag/fnv1a), mcp(stdio), cdp(loopback-experimental)\n")
+  out.push("ssrf_ipv4_selftest: ${v4_ok}\n")
+  out.push("ssrf_ipv6_selftest: ${v6_ok}\n")
+  out.push("cache_dir: ${cache_status}\n")
+  out.push("exit_codes: 0=ok 1=runtime_or_net_error 2=usage_or_bad_args 3=ssrf_or_policy_blocked 4=unchanged_304\n")
+  out.push("caveats: blood_caps_not_a_sandbox=true, tls_crypto_unaudited=true, direct_https_disabled=true, js_engine=none\n")
+  out
+}
+
+fn schema_json() -> str {
+  let out = "{\"name\":\"umbra\",\"version\":\"${VERSION}\","
+  out.push("\"commands\":[\"fetch\",\"discover\",\"extract\",\"scrape\",\"doctor\",\"schema\",\"mcp\",\"serve\"],")
+  out.push("\"flags\":[\"format\",\"max-tokens\",\"offset\",\"concurrency\",\"port\",\"cache-dir\",\"user-agent\",\"stdin\",\"jsonl\",\"quiet\",\"wrap-untrusted\",\"allow-private-network\",\"ignore-robots\",\"version\",\"help\"],")
+  out.push("\"exit_codes\":{\"0\":\"ok\",\"1\":\"runtime_or_network_error\",\"2\":\"usage_or_bad_args\",\"3\":\"ssrf_or_policy_blocked\",\"4\":\"unchanged_304\"},")
+  out.push("\"formats\":[\"markdown\",\"refs\",\"outline\",\"links\",\"structured\",\"json\"],")
+  out.push("\"scrape_record\":[\"url\",\"ok\",\"unchanged\",\"markdown_negotiated\",\"status\",\"title\",\"markdown\",\"etag\",\"last_modified\",\"content_hash\",\"diff_added_lines\",\"diff_removed_lines\",\"prompt_injection_signals\",\"ref_count\",\"link_count\",\"error_code\",\"error_message\"],")
+  out.push("\"mcp_tools\":[\"navigate\",\"snapshot_refs\",\"click_ref\",\"fill_and_submit\",\"extract_markdown\",\"get_outline\",\"search_page\",\"back\",\"list_links\",\"session_reset\"]")
+  out.push("}")
+  out
+}
+
+fn log_err(quiet: bool, msg: str) needs { std.sys.Stdio } {
+  if !quiet {
+    std.sys.Stdio.eprintln(msg)
+  }
+}
+
+pub fn run(args: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+  let ua = if args.user_agent.len() > 0 { args.user_agent } else { DEFAULT_UA }
+  let nonce = umbra.sanitize.generate_nonce(std.sys.Clock.now())
+  try {
+    if args.version {
+      std.sys.Stdio.write_out("umbra ${VERSION} (pure Blood v0.0.28, zero-JS, zero-C++)\n")?
+      return 0
+    }
+    if args.help {
+      std.sys.Stdio.write_out(help_text())?
+      return 0
+    }
+    match args.command {
+      "fetch" => {
+        if args.target.len() == 0 {
+          log_err(args.quiet, "usage: umbra fetch <url> [--format markdown|refs|outline|links|structured|json] [--max-tokens N] [--offset N] [--cache-dir DIR] [--wrap-untrusted]")
+          return 2
+        }
+        let session = umbra.session.new_session_with_cache("cli", ua, args.allow_private_network, args.ignore_robots, args.cache_dir)?
+        let rec = umbra.session.navigate(mut session, args.target)
+        let code = umbra.session.exit_code_for_record(rec)
+        if !rec.ok && !rec.unchanged {
+          log_err(args.quiet, "${rec.error_code}: ${rec.error_message}")
+          return code
+        }
+        std.sys.Stdio.write_out("${format_fetch(session, args, nonce)}\n")?
+        code
+      },
+      "discover" => {
+        if args.target.len() == 0 {
+          log_err(args.quiet, "usage: umbra discover <url>")
+          return 2
+        }
+        let report = umbra.discover.discover(args.target, ua, args.allow_private_network)
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+        0
+      },
+      "extract" => {
+        if args.target.len() == 0 {
+          log_err(args.quiet, "usage: umbra extract <url> [--cache-dir DIR] [--wrap-untrusted]")
+          return 2
+        }
+        let session = umbra.session.new_session_with_cache("extract", ua, args.allow_private_network, args.ignore_robots, args.cache_dir)?
+        let rec = umbra.session.navigate(mut session, args.target)
+        let code = umbra.session.exit_code_for_record(rec)
+        if !rec.ok && !rec.unchanged {
+          log_err(args.quiet, "${rec.error_code}: ${rec.error_message}")
+          return code
+        }
+        let out = match session.current_doc {
+          .Some(doc) => std.json.encode(umbra.extract.extract_structured(doc, session.current_url)),
+          .None => "{}",
+        }
+        if args.wrap_untrusted {
+          std.sys.Stdio.write_out("${umbra.sanitize.wrap_untrusted(out, session.current_url, nonce)}\n")?
+        } else {
+          std.sys.Stdio.write_out("$out\n")?
+        }
+        code
+      },
+      "scrape" => {
+        let raw = if args.stdin {
+          let buf = ""
+          let reader = std.io.StdinLineReader.new(.{})
+          while true {
+            match reader.next_line()? {
+              .Some(line) => {
+                buf.push(line)
+                buf.push("\n")
+              },
+              .None => break,
+            }
+          }
+          buf
+        } else {
+          if args.target.len() == 0 {
+            log_err(args.quiet, "usage: umbra scrape <urls_file> | --stdin [--concurrency N] [--format markdown|json] [--jsonl] [--cache-dir DIR]")
+            return 2
+          }
+          std.sys.Fs.read_text(args.target)?
+        }
+        let urls = read_urls_from_text(raw)
+        let recs = umbra.session.scrape_batch(urls, args.concurrency, ua, args.allow_private_network, args.ignore_robots, args.cache_dir)
+        let any_ssrf = false
+        let any_err = false
+        if args.format == "markdown" && !args.jsonl {
+          for rec in recs {
+            if rec.ok {
+              let body = if args.wrap_untrusted {
+                umbra.sanitize.wrap_untrusted(rec.markdown, rec.url, nonce)
+              } else {
+                rec.markdown
+              }
+              std.sys.Stdio.write_out("## ${rec.url}\n\n$body\n\n")?
+            } else {
+              let c = umbra.session.exit_code_for_record(rec)
+              if c == 3 { any_ssrf = true } else { any_err = true }
+              std.sys.Stdio.write_out("## ${rec.url}\n\nERROR ${rec.error_code}: ${rec.error_message}\n\n")?
+            }
+          }
+        } else {
+          for rec in recs {
+            if !rec.ok && !rec.unchanged {
+              let c = umbra.session.exit_code_for_record(rec)
+              if c == 3 { any_ssrf = true } else { any_err = true }
+            }
+            std.sys.Stdio.write_out("${std.json.encode(rec)}\n")?
+          }
+        }
+        if any_ssrf { 3 } else if any_err { 1 } else { 0 }
+      },
+      "doctor" => {
+        std.sys.Stdio.write_out(doctor_report(args.cache_dir))?
+        0
+      },
+      "schema" => {
+        std.sys.Stdio.write_out("${schema_json()}\n")?
+        0
+      },
+      "mcp" => {
+        umbra.mcp_server.serve_stdio(ua, args.allow_private_network, args.ignore_robots)?
+        0
+      },
+      "serve" => {
+        umbra.cdp_server.serve(args.port, ua, args.allow_private_network, args.ignore_robots)?
+        0
+      },
+      _ => {
+        log_err(args.quiet, help_text())
+        2
+      },
+    }
+  } catch {
+    std.sys.IoError { .. } => {
+      log_err(args.quiet, "umbra I/O error")
+      1
+    },
+    std.io.TooLong { .. } => {
+      log_err(args.quiet, "umbra error: input line too long")
+      1
+    },
+    std.Malformed { .. } => {
+      log_err(args.quiet, "umbra error: malformed input")
+      1
+    },
+  }
+}
+
+pub fn main() -> u8 {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let args = try {
+      cli.parse<CliArgs>(std.os.args())?
+    } catch {
+      u => {
+        if u.code == 0 {
+          try { std.sys.Stdio.write_out(u.message)? } catch { _ => {} }
+        } else {
+          std.sys.Stdio.eprintln(u.message)
+        }
+        return u.code
+      },
+    }
+    run(args)
+  }
+}
